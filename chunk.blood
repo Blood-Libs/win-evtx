@@ -1,0 +1,458 @@
+/// Windows Event Log (`.evtx`) 65,536-byte Chunk Header (`"ElfChnk\0"`),
+/// header & event-records IEEE CRC-32 validation, inline string/template offset tables,
+/// XML 1.0 `Name` validation, and zero-allocation `EvtxChunkView`.
+namespace win_evtx
+
+/// Fixed size of a complete EVTX chunk in bytes (64 KiB).
+pub const EVTX_CHUNK_SIZE: u64 = 65536u64
+/// Fixed size of the EVTX chunk header in bytes (128B fixed fields + 256B string table + 128B template table).
+pub const EVTX_CHUNK_HEADER_SIZE: u64 = 512u64
+/// Expected `header_size` field in an EVTX chunk header (`128`).
+pub const EVTX_CHUNK_FIXED_HEADER_SIZE: u32 = 128u32
+/// Number of hash buckets in `common_string_offsets`.
+pub const EVTX_STRING_TABLE_BUCKETS: u64 = 64u64
+/// Number of hash buckets in `template_offsets`.
+pub const EVTX_TEMPLATE_TABLE_BUCKETS: u64 = 32u64
+
+/// Chunk header flag: clean / no flags set.
+pub const CHUNK_FLAG_EMPTY: u32 = 0x0u32
+/// Chunk header flag: chunk was modified without a clean flush (`DIRTY`).
+pub const CHUNK_FLAG_DIRTY: u32 = 0x1u32
+/// Chunk header flag: CRC-32 checksums are omitted (`NO_CRC32`).
+pub const CHUNK_FLAG_NO_CRC32: u32 = 0x4u32
+
+/// Little-endian u64 encoding of the 8-byte chunk signature `"ElfChnk\0"`.
+priv const ELF_CHNK_MAGIC_LE: u64 = 0x006B_6E68_4366_6C45u64
+
+/// Return `true` if `data` starts with `"ElfChnk\0"`.
+@inline(always)
+pub fn is_chunk_magic(data: [u8]) -> bool {
+    data.len() >= 8u64 && std.bytes.load_u64_le(data, 0u64) == ELF_CHNK_MAGIC_LE
+}
+
+/// Fast 8-byte word check returning `true` iff every byte in `data` is `0x00`.
+pub fn is_all_zero_bytes(data: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    let end8: u64 = n & ~7u64
+    while i < end8 {
+        if std.bytes.load_u64_le(data, i) != 0u64 {
+            return false
+        }
+        i += 8u64
+    }
+    while i < n {
+        if data[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compact fixed scalar fields of an EVTX chunk header (bytes `0..128`), without copying
+/// the 384-byte inline offset tables.
+@derive(Copy, Eq, Show)
+pub struct EvtxChunkMeta {
+    pub first_event_record_number: u64
+    pub last_event_record_number: u64
+    pub first_event_record_id: u64
+    pub last_event_record_id: u64
+    pub header_size: u32
+    pub last_event_record_data_offset: u32
+    pub free_space_offset: u32
+    pub event_records_checksum: u32
+    pub flags: u32
+    pub header_checksum: u32
+}
+
+/// Full 512-byte EVTX chunk header including the inline `common_string_offsets: [u32; 64]`
+/// and `template_offsets: [u32; 32]` tables.
+@derive(Copy, Eq, Show)
+pub struct EvtxChunkHeader {
+    pub first_event_record_number: u64
+    pub last_event_record_number: u64
+    pub first_event_record_id: u64
+    pub last_event_record_id: u64
+    pub header_size: u32
+    pub last_event_record_data_offset: u32
+    pub free_space_offset: u32
+    pub event_records_checksum: u32
+    pub flags: u32
+    pub header_checksum: u32
+    pub common_string_offsets: [u32; 64]
+    pub template_offsets: [u32; 32]
+}
+
+/// Parse the compact scalar metadata of a chunk header from `data[0..512]`.
+pub fn EvtxChunkMeta.parse(data: [u8], chunk_index: u64) -> EvtxChunkMeta fails { EvtxError } {
+    if data.len() < EVTX_CHUNK_HEADER_SIZE {
+        fail .Truncated { needed: EVTX_CHUNK_HEADER_SIZE, available: data.len() }
+    }
+    if std.bytes.load_u64_le(data, 0u64) != ELF_CHNK_MAGIC_LE {
+        fail .InvalidChunkMagic { chunk_index: chunk_index }
+    }
+    EvtxChunkMeta {
+        first_event_record_number: std.bytes.load_u64_le(data, 8u64),
+        last_event_record_number: std.bytes.load_u64_le(data, 16u64),
+        first_event_record_id: std.bytes.load_u64_le(data, 24u64),
+        last_event_record_id: std.bytes.load_u64_le(data, 32u64),
+        header_size: std.bytes.load_u32_le(data, 40u64),
+        last_event_record_data_offset: std.bytes.load_u32_le(data, 44u64),
+        free_space_offset: std.bytes.load_u32_le(data, 48u64),
+        event_records_checksum: std.bytes.load_u32_le(data, 52u64),
+        flags: std.bytes.load_u32_le(data, 120u64),
+        header_checksum: std.bytes.load_u32_le(data, 124u64),
+    }
+}
+
+/// Parse the full 512-byte EVTX chunk header including both inline hash-bucket tables.
+pub fn EvtxChunkHeader.parse(data: [u8], chunk_index: u64) -> EvtxChunkHeader fails { EvtxError } {
+    let m: EvtxChunkMeta = EvtxChunkMeta.parse(data, chunk_index)?
+    let strings: [u32; 64] = [0u32; 64]
+    let si: u64 = 0u64
+    while si < 64u64 {
+        strings[si] = std.bytes.load_u32_le(data, 128u64 + si * 4u64)
+        si += 1u64
+    }
+    let templates: [u32; 32] = [0u32; 32]
+    let ti: u64 = 0u64
+    while ti < 32u64 {
+        templates[ti] = std.bytes.load_u32_le(data, 384u64 + ti * 4u64)
+        ti += 1u64
+    }
+    EvtxChunkHeader {
+        first_event_record_number: m.first_event_record_number,
+        last_event_record_number: m.last_event_record_number,
+        first_event_record_id: m.first_event_record_id,
+        last_event_record_id: m.last_event_record_id,
+        header_size: m.header_size,
+        last_event_record_data_offset: m.last_event_record_data_offset,
+        free_space_offset: m.free_space_offset,
+        event_records_checksum: m.event_records_checksum,
+        flags: m.flags,
+        header_checksum: m.header_checksum,
+        common_string_offsets: strings,
+        template_offsets: templates,
+    }
+}
+
+/// Compute the EVTX chunk header IEEE CRC-32 over bytes `0..120` followed by bytes `128..512`
+/// (excluding `flags` at `120..124` and `header_checksum` at `124..128`).
+pub fn compute_chunk_header_crc32(chunk_data: [u8]) -> u32 fails { EvtxError } {
+    if chunk_data.len() < EVTX_CHUNK_HEADER_SIZE {
+        fail .Truncated { needed: EVTX_CHUNK_HEADER_SIZE, available: chunk_data.len() }
+    }
+    let crc: Crc32Ieee = Crc32Ieee.new()
+    crc.update(chunk_data[0u64..120u64])
+    crc.update(chunk_data[128u64..512u64])
+    crc.finalize()
+}
+
+/// Zero-allocation view over a single EVTX chunk (up to 65,536 bytes).
+@derive(Copy)
+pub struct EvtxChunkView {
+    pub chunk_index: u64
+    pub data: [u8]
+    pub meta: EvtxChunkMeta
+}
+
+/// Parse a chunk slice without enforcing CRC-32 checksums (header magic is still verified).
+pub fn EvtxChunkView.parse(data: [u8], chunk_index: u64) -> EvtxChunkView fails { EvtxError } {
+    let meta: EvtxChunkMeta = EvtxChunkMeta.parse(data, chunk_index)?
+    EvtxChunkView {
+        chunk_index: chunk_index,
+        data: data,
+        meta: meta,
+    }
+}
+
+/// Parse a chunk slice and strictly verify both its header CRC-32 and event-records CRC-32
+/// (unless `CHUNK_FLAG_NO_CRC32` is set).
+pub fn EvtxChunkView.parse_strict(data: [u8], chunk_index: u64) -> EvtxChunkView fails { EvtxError } {
+    let view: EvtxChunkView = EvtxChunkView.parse(data, chunk_index)?
+    view.validate_checksums()?
+    view
+}
+
+/// Materialize the full `EvtxChunkHeader` (including the 64 string and 32 template bucket arrays).
+pub fn EvtxChunkView.header(c: EvtxChunkView) -> EvtxChunkHeader {
+    let strings: [u32; 64] = [0u32; 64]
+    let si: u64 = 0u64
+    while si < 64u64 {
+        strings[si] = std.bytes.load_u32_le(c.data, 128u64 + si * 4u64)
+        si += 1u64
+    }
+    let templates: [u32; 32] = [0u32; 32]
+    let ti: u64 = 0u64
+    while ti < 32u64 {
+        templates[ti] = std.bytes.load_u32_le(c.data, 384u64 + ti * 4u64)
+        ti += 1u64
+    }
+    EvtxChunkHeader {
+        first_event_record_number: c.meta.first_event_record_number,
+        last_event_record_number: c.meta.last_event_record_number,
+        first_event_record_id: c.meta.first_event_record_id,
+        last_event_record_id: c.meta.last_event_record_id,
+        header_size: c.meta.header_size,
+        last_event_record_data_offset: c.meta.last_event_record_data_offset,
+        free_space_offset: c.meta.free_space_offset,
+        event_records_checksum: c.meta.event_records_checksum,
+        flags: c.meta.flags,
+        header_checksum: c.meta.header_checksum,
+        common_string_offsets: strings,
+        template_offsets: templates,
+    }
+}
+
+/// Read bucket `bucket` (`0..64`) from the inline `common_string_offsets` table in O(1).
+@inline(always)
+pub fn EvtxChunkView.common_string_offset(c: EvtxChunkView, bucket: u64) -> u32 fails { EvtxError } {
+    if bucket >= EVTX_STRING_TABLE_BUCKETS {
+        fail .OffsetOutOfBounds { offset: bucket, len: EVTX_STRING_TABLE_BUCKETS }
+    }
+    std.bytes.load_u32_le(c.data, 128u64 + bucket * 4u64)
+}
+
+/// Read bucket `bucket` (`0..32`) from the inline `template_offsets` table in O(1).
+@inline(always)
+pub fn EvtxChunkView.template_offset(c: EvtxChunkView, bucket: u64) -> u32 fails { EvtxError } {
+    if bucket >= EVTX_TEMPLATE_TABLE_BUCKETS {
+        fail .OffsetOutOfBounds { offset: bucket, len: EVTX_TEMPLATE_TABLE_BUCKETS }
+    }
+    std.bytes.load_u32_le(c.data, 384u64 + bucket * 4u64)
+}
+
+/// Compute the header IEEE CRC-32 (`0..120` + `128..512`) for this chunk.
+@inline(always)
+pub fn EvtxChunkView.compute_header_checksum(c: EvtxChunkView) -> u32 {
+    let crc: Crc32Ieee = Crc32Ieee.new()
+    crc.update(c.data[0u64..120u64])
+    crc.update(c.data[128u64..512u64])
+    crc.finalize()
+}
+
+/// Compute the event-records IEEE CRC-32 (`512..free_space_offset`) for this chunk.
+pub fn EvtxChunkView.compute_records_checksum(c: EvtxChunkView) -> u32 fails { EvtxError } {
+    let free_off: u64 = c.meta.free_space_offset.to_u64()
+    if free_off < EVTX_CHUNK_HEADER_SIZE || free_off > c.data.len() {
+        fail .InvalidFreeSpaceOffset { offset: c.meta.free_space_offset }
+    }
+    crc32_ieee(c.data[EVTX_CHUNK_HEADER_SIZE..free_off])
+}
+
+/// Return `true` if `CHUNK_FLAG_NO_CRC32` is set or the header CRC-32 matches.
+@inline(always)
+pub fn EvtxChunkView.validate_header_checksum(c: EvtxChunkView) -> bool {
+    if (c.meta.flags & CHUNK_FLAG_NO_CRC32) != 0u32 {
+        return true
+    }
+    c.compute_header_checksum() == c.meta.header_checksum
+}
+
+/// Return `true` if `CHUNK_FLAG_NO_CRC32` is set or the event-records CRC-32 matches.
+pub fn EvtxChunkView.validate_records_checksum(c: EvtxChunkView) -> bool {
+    if (c.meta.flags & CHUNK_FLAG_NO_CRC32) != 0u32 {
+        return true
+    }
+    let free_off: u64 = c.meta.free_space_offset.to_u64()
+    if free_off < EVTX_CHUNK_HEADER_SIZE || free_off > c.data.len() {
+        return false
+    }
+    crc32_ieee(c.data[EVTX_CHUNK_HEADER_SIZE..free_off]) == c.meta.event_records_checksum
+}
+
+/// Strictly validate both header CRC-32 and event-records CRC-32, failing with a specific error.
+pub fn EvtxChunkView.validate_checksums(c: EvtxChunkView) fails { EvtxError } {
+    if (c.meta.flags & CHUNK_FLAG_NO_CRC32) != 0u32 {
+        return ()
+    }
+    let found_hdr: u32 = c.compute_header_checksum()
+    if found_hdr != c.meta.header_checksum {
+        fail .InvalidChunkHeaderChecksum {
+            chunk_index: c.chunk_index,
+            expected: c.meta.header_checksum,
+            found: found_hdr,
+        }
+    }
+    let found_rec: u32 = c.compute_records_checksum()?
+    if found_rec != c.meta.event_records_checksum {
+        fail .InvalidChunkRecordsChecksum {
+            chunk_index: c.chunk_index,
+            expected: c.meta.event_records_checksum,
+            found: found_rec,
+        }
+    }
+}
+
+/// Return a zero-allocation iterator over live event records in this chunk (lenient trailing size).
+@inline(always)
+pub fn EvtxChunkView.records(c: EvtxChunkView) -> RecordIter {
+    RecordIter.new(c, false)
+}
+
+/// Return a zero-allocation iterator over live event records requiring strict `size_copy == size`.
+@inline(always)
+pub fn EvtxChunkView.records_strict(c: EvtxChunkView) -> RecordIter {
+    RecordIter.new(c, true)
+}
+
+// ---------------------------------------------------------------------------
+// Chunk String Table Entry Lookup & XML 1.0 Name Validation
+// ---------------------------------------------------------------------------
+
+/// Decoded chunk string-table entry view (zero-allocation slice into `chunk_data`).
+@derive(Copy, Eq)
+pub struct ChunkNameView {
+    pub offset: u32
+    pub next_string_offset: u32
+    pub hash: u16
+    pub char_count: u16
+    /// Raw UTF-16LE byte slice (length `<= char_count * 2`, trimmed at the first NUL code unit).
+    pub utf16le: [u8]
+}
+
+/// Read a chunk string-table name entry at chunk-relative `name_offset` and validate that
+/// its text is a legal XML 1.0 `Name`. Zero heap allocations.
+pub fn read_chunk_name_entry(chunk_data: [u8], name_offset: u32) -> ChunkNameView fails { EvtxError } {
+    let off: u64 = name_offset.to_u64()
+    if off > chunk_data.len() || chunk_data.len() - off < 10u64 {
+        fail .OffsetOutOfBounds { offset: off, len: chunk_data.len() }
+    }
+    let next_off: u32 = std.bytes.load_u32_le(chunk_data, off)
+    let hash: u16 = std.bytes.load_u16_le(chunk_data, off + 4u64)
+    let char_count: u16 = std.bytes.load_u16_le(chunk_data, off + 6u64)
+    let byte_len: u64 = char_count.to_u64() * 2u64
+    let body_start: u64 = off + 8u64
+    // String table entries carry a 2-byte NUL terminator after `char_count` UTF-16 code units.
+    if byte_len + 2u64 > chunk_data.len() - body_start {
+        fail .Truncated { needed: byte_len + 2u64, available: chunk_data.len() - body_start }
+    }
+    let raw: [u8] = chunk_data[body_start..body_start + byte_len]
+    // Trim at first embedded UTF-16 NUL if present.
+    let eff_len: u64 = byte_len
+    let k: u64 = 0u64
+    while k < byte_len {
+        if raw[k] == 0u8 && raw[k + 1u64] == 0u8 {
+            eff_len = k
+            break
+        }
+        k += 2u64
+    }
+    let trimmed: [u8] = raw[0u64..eff_len]
+    if !is_valid_xml_name_utf16le(trimmed) {
+        fail .InvalidXmlName { offset: off }
+    }
+    ChunkNameView {
+        offset: name_offset,
+        next_string_offset: next_off,
+        hash: hash,
+        char_count: char_count,
+        utf16le: trimmed,
+    }
+}
+
+@inline(always)
+priv fn is_xml_name_start_cp(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return (cp >= 0x41u32 && cp <= 0x5Au32)
+            || (cp >= 0x61u32 && cp <= 0x7Au32)
+            || cp == 0x5Fu32
+            || cp == 0x3Au32
+    }
+    (cp >= 0xC0u32 && cp <= 0xD6u32)
+        || (cp >= 0xD8u32 && cp <= 0xF6u32)
+        || (cp >= 0xF8u32 && cp <= 0x2FFu32)
+        || (cp >= 0x370u32 && cp <= 0x37Du32)
+        || (cp >= 0x37Fu32 && cp <= 0x1FFFu32)
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || (cp >= 0x2070u32 && cp <= 0x218Fu32)
+        || (cp >= 0x2C00u32 && cp <= 0x2FEFu32)
+        || (cp >= 0x3001u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFDCFu32)
+        || (cp >= 0xFDF0u32 && cp <= 0xFFFDu32)
+        || (cp >= 0x10000u32 && cp <= 0xEFFFFu32)
+}
+
+@inline(always)
+priv fn is_xml_name_cont_cp(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return (cp >= 0x41u32 && cp <= 0x5Au32)
+            || (cp >= 0x61u32 && cp <= 0x7Au32)
+            || (cp >= 0x30u32 && cp <= 0x39u32)
+            || cp == 0x5Fu32
+            || cp == 0x3Au32
+            || cp == 0x2Du32
+            || cp == 0x2Eu32
+    }
+    is_xml_name_start_cp(cp)
+        || cp == 0xB7u32
+        || (cp >= 0x300u32 && cp <= 0x36Fu32)
+        || cp == 0x203Fu32
+        || cp == 0x2040u32
+}
+
+/// Validate a UTF-16LE byte slice against XML 1.0 (5th edition) `Name` production (`[4]`/`[4a]`).
+pub fn is_valid_xml_name_utf16le(utf16le: [u8]) -> bool {
+    let n: u64 = utf16le.len()
+    if n < 2u64 || (n & 1u64) != 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    let first: bool = true
+    while i < n {
+        let u0: u32 = std.bytes.load_u16_le(utf16le, i).to_u32()
+        i += 2u64
+        let cp: u32 = u0
+        if u0 >= 0xD800u32 && u0 <= 0xDBFFu32 {
+            if i >= n {
+                return false
+            }
+            let u1: u32 = std.bytes.load_u16_le(utf16le, i).to_u32()
+            if u1 < 0xDC00u32 || u1 > 0xDFFFu32 {
+                return false
+            }
+            i += 2u64
+            cp = 0x10000u32 + ((u0 - 0xD800u32) << 10u32) + (u1 - 0xDC00u32)
+        } else if u0 >= 0xDC00u32 && u0 <= 0xDFFFu32 {
+            return false
+        }
+        if first {
+            if !is_xml_name_start_cp(cp) {
+                return false
+            }
+            first = false
+        } else {
+            if !is_xml_name_cont_cp(cp) {
+                return false
+            }
+        }
+    }
+    !first
+}
+
+/// Validate a UTF-8 string against XML 1.0 (5th edition) `Name` production.
+pub fn is_valid_xml_name_str(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    let first: bool = true
+    while i < n {
+        let (cp, step): (u32, u64) = decode_utf8_str_at(s, i)
+        i += step
+        if first {
+            if !is_xml_name_start_cp(cp) {
+                return false
+            }
+            first = false
+        } else {
+            if !is_xml_name_cont_cp(cp) {
+                return false
+            }
+        }
+    }
+    !first
+}

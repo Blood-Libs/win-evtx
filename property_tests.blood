@@ -1,0 +1,333 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `EvtxFileView`,
+/// `ChunkIter`, `OrderedChunkIter`, `RecordIter`, IEEE CRC-32 validation, and reused-scratch
+/// XML rendering, plus `std.Tape` property round-trip tests and zero-trap fuzzing.
+namespace win_evtx
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_evtx_walk_and_crc32(buf: [u8]) -> u64 fails { EvtxError } {
+    let fv: EvtxFileView = EvtxFileView.parse_strict(buf)?
+    let fh: EvtxFileHeader = fv.header()
+    let acc: u64 = fh.first_chunk_number
+        + fh.last_chunk_number
+        + fh.next_record_identifier
+        + fh.chunk_count.to_u64()
+        + fh.checksum.to_u64()
+
+    let cit: ChunkIter = fv.chunks_strict()
+    loop {
+        let .Some(chunk) = cit.next()? else { break }
+        chunk.validate_checksums()?
+        acc = acc + chunk.meta.first_event_record_id
+            + chunk.meta.last_event_record_id
+            + chunk.meta.header_checksum.to_u64()
+            + chunk.meta.event_records_checksum.to_u64()
+        let rit: RecordIter = chunk.records_strict()
+        loop {
+            let .Some(rec) = rit.next()? else { break }
+            let dt: DateTimeFields = rec.timestamp_fields()
+            let (usec, uns): (i64, u32) = rec.timestamp_unix_secs_nanos()
+            acc = acc + rec.event_record_id
+                + rec.size.to_u64()
+                + rec.binxml_size.to_u64()
+                + dt.year.to_u64()
+                + dt.month.to_u64()
+                + dt.day.to_u64()
+                + usec.to_u64()
+                + uns.to_u64()
+        }
+    }
+
+    // Also prove OrderedChunkIter is 0 heap allocations.
+    let oit: OrderedChunkIter = fv.chunks_in_record_order(true)
+    loop {
+        let .Some(chunk) = oit.next()? else { break }
+        acc = acc + chunk.chunk_index + chunk.meta.free_space_offset.to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_render_records_reused_buffers(
+    buf: [u8],
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { EvtxError } {
+    let fv: EvtxFileView = EvtxFileView.parse_strict(buf)?
+    let cit: ChunkIter = fv.chunks_strict()
+    let total_xml_bytes: u64 = 0u64
+    loop {
+        let .Some(chunk) = cit.next()? else { break }
+        let rit: RecordIter = chunk.records_strict()
+        loop {
+            let .Some(rec) = rit.next()? else { break }
+            out.clear()
+            render_record_xml_with_scratch(rec, RenderOptions.default(), mut scratch, mut out)?
+            total_xml_bytes += out.len()
+        }
+    }
+    total_xml_bytes
+}
+
+test "budget_zero_alloc_file_chunk_record_and_crc32_walk" {
+    let w: EvtxWriter = EvtxWriter.new()
+    let tpl: TemplateDef = make_security_4624_template()
+    let ft: u64 = fields_to_filetime(2026u16, 12u8, 31u8, 10u8, 0u8, 0u8, 5000000u32)?
+    let i: u64 = 1u64
+    while i <= 10u64 {
+        let vals: Vec<SubstValue> = make_4624_values(i, ft + i * 1_000_000u64, "budget_user")
+        w.write_template_record(i, ft + i * 1_000_000u64, tpl, vals.view_of())?
+        if i == 5u64 {
+            w.finish_chunk()
+        }
+        i += 1u64
+    }
+    let raw: Vec<u8> = w.finish()?
+
+    let score: u64 = zero_alloc_evtx_walk_and_crc32(raw.view_of())?
+    assert score > 0u64
+
+    // Pre-allocate scratch & output once, then verify rendering all 10 records does 0 heap allocs.
+    let scratch: RenderScratch = RenderScratch.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let xml_total: u64 = zero_alloc_render_records_reused_buffers(raw.view_of(), mut scratch, mut out)?
+    assert xml_total > 5000u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests
+// ---------------------------------------------------------------------------
+
+test "property_filetime_calendar_bijection" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let i: u64 = 0u64
+    while i < 24u64 {
+        let year: u16 = (1601u64 + t.pick(8398u64)).to_u16()
+        let month: u8 = (1u64 + t.pick(12u64)).to_u8()
+        let max_d: u64 = days_in_month(year, month.to_u16()).to_u64()
+        let day: u8 = (1u64 + t.pick(max_d)).to_u8()
+        let hour: u8 = t.pick(24u64).to_u8()
+        let minute: u8 = t.pick(60u64).to_u8()
+        let second: u8 = t.pick(60u64).to_u8()
+        let ticks: u32 = t.pick(10_000_000u64).to_u32()
+
+        let ft: u64 = fields_to_filetime(year, month, day, hour, minute, second, ticks)?
+        let back: DateTimeFields = filetime_to_fields(ft)
+        assert back.year == year
+        assert back.month == month
+        assert back.day == day
+        assert back.hour == hour
+        assert back.minute == minute
+        assert back.second == second
+        assert back.ticks == ticks
+
+        let .Some((_, ns)) = filetime_to_unix_secs_nanos(ft) else { assert false; return }
+        assert ns == ticks * 100u32
+        i += 1u64
+    }
+}
+
+test "property_evtx_writer_roundtrip_records_and_crc32" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: EvtxWriter = EvtxWriter.new()
+    let tpl: TemplateDef = make_security_4624_template()
+    let rec_count: u64 = 1u64 + t.pick(8u64)
+    let base_id: u64 = 1u64 + t.pick(10000u64)
+    let base_ft: u64 = fields_to_filetime(2026u16, 3u8, 15u8, 14u8, 0u8, 0u8, 0u32)?
+
+    let i: u64 = 0u64
+    while i < rec_count {
+        let rid: u64 = base_id + i
+        let ft: u64 = base_ft + t.pick(864_000_000_001u64)
+        let user_choice: u8 = t.pick(4u64).to_u8()
+        let uname: str = match user_choice {
+            0u8 => "Administrator",
+            1u8 => "svc_backup&restore",
+            2u8 => "alice<dev>",
+            _ => "SYSTEM",
+        }
+        let vals: Vec<SubstValue> = make_4624_values(rid, ft, uname)
+        w.write_template_record(rid, ft, tpl, vals.view_of())?
+        i += 1u64
+    }
+    let raw: Vec<u8> = w.finish()?
+
+    let fv: EvtxFileView = EvtxFileView.parse_strict(raw.view_of())?
+    let cit: ChunkIter = fv.chunks_strict()
+    let seen: u64 = 0u64
+    let scratch: RenderScratch = RenderScratch.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    loop {
+        let .Some(c) = cit.next()? else { break }
+        let rit: RecordIter = c.records_strict()
+        loop {
+            let .Some(rec) = rit.next()? else { break }
+            assert rec.event_record_id == base_id + seen
+            out.clear()
+            render_record_xml_with_scratch(rec, RenderOptions.default(), mut scratch, mut out)?
+            let xml: str = std.bytes.to_str(out.view_of())?
+            assert str_contains(xml, "<Event xmlns=")
+            assert str_contains(xml, "</Event>")
+            seen += 1u64
+        }
+    }
+    assert seen == rec_count
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzzing (Mutated EVTX & Arbitrary Random Bytes)
+// ---------------------------------------------------------------------------
+
+priv fn try_render_no_trap(rec: EvtxRecordView, mut scratch: RenderScratch, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    try {
+        render_record_xml_with_scratch(rec, RenderOptions.default(), mut scratch, mut out)?
+        out.len()
+    } catch {
+        EvtxError.Truncated { .. }
+        | EvtxError.IntegerOverflow
+        | EvtxError.InvalidFileMagic
+        | EvtxError.InvalidFileHeaderChecksum { .. }
+        | EvtxError.InvalidChunkMagic { .. }
+        | EvtxError.InvalidChunkHeaderChecksum { .. }
+        | EvtxError.InvalidChunkRecordsChecksum { .. }
+        | EvtxError.InvalidFreeSpaceOffset { .. }
+        | EvtxError.InvalidRecordMagic { .. }
+        | EvtxError.InvalidRecordSize { .. }
+        | EvtxError.RecordSizeMismatch { .. }
+        | EvtxError.InvalidToken { .. }
+        | EvtxError.InvalidValueType { .. }
+        | EvtxError.InvalidXmlName { .. }
+        | EvtxError.InvalidUtf16 { .. }
+        | EvtxError.InvalidBinXmlStructure { .. }
+        | EvtxError.OffsetOutOfBounds { .. }
+        | EvtxError.MaxDepthExceeded { .. }
+        | EvtxError.OutputLimitExceeded
+        | EvtxError.ChunkFull
+        | EvtxError.InvalidWriterInput => 0u64,
+    }
+}
+
+priv fn exercise_evtx_no_trap(buf: [u8]) -> u64 {
+    let score: u64 = 0u64
+    let scratch: RenderScratch = RenderScratch.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let walked: u64 = try {
+        let fv: EvtxFileView = EvtxFileView.parse(buf)?
+        score += fv.header.chunk_count.to_u64()
+        let cit: ChunkIter = fv.chunks()
+        let chunk_cap: u64 = 0u64
+        while chunk_cap < 4u64 {
+            let .Some(c) = cit.next()? else { break }
+            let _ = c.validate_header_checksum()
+            let _ = c.validate_records_checksum()
+            let rit: RecordIter = c.records()
+            let rec_cap: u64 = 0u64
+            while rec_cap < 16u64 {
+                let .Some(rec) = rit.next()? else { break }
+                score += try_render_no_trap(rec, mut scratch, mut out)
+                rec_cap += 1u64
+            }
+            chunk_cap += 1u64
+        }
+        score
+    } catch {
+        EvtxError.Truncated { .. }
+        | EvtxError.IntegerOverflow
+        | EvtxError.InvalidFileMagic
+        | EvtxError.InvalidFileHeaderChecksum { .. }
+        | EvtxError.InvalidChunkMagic { .. }
+        | EvtxError.InvalidChunkHeaderChecksum { .. }
+        | EvtxError.InvalidChunkRecordsChecksum { .. }
+        | EvtxError.InvalidFreeSpaceOffset { .. }
+        | EvtxError.InvalidRecordMagic { .. }
+        | EvtxError.InvalidRecordSize { .. }
+        | EvtxError.RecordSizeMismatch { .. }
+        | EvtxError.InvalidToken { .. }
+        | EvtxError.InvalidValueType { .. }
+        | EvtxError.InvalidXmlName { .. }
+        | EvtxError.InvalidUtf16 { .. }
+        | EvtxError.InvalidBinXmlStructure { .. }
+        | EvtxError.OffsetOutOfBounds { .. }
+        | EvtxError.MaxDepthExceeded { .. }
+        | EvtxError.OutputLimitExceeded
+        | EvtxError.ChunkFull
+        | EvtxError.InvalidWriterInput => score,
+    }
+    walked
+}
+
+priv fn try_chunk_parse_no_trap(buf: [u8]) -> bool {
+    try {
+        let _ = EvtxChunkView.parse(buf, 0u64)?
+        true
+    } catch {
+        EvtxError.Truncated { .. }
+        | EvtxError.IntegerOverflow
+        | EvtxError.InvalidFileMagic
+        | EvtxError.InvalidFileHeaderChecksum { .. }
+        | EvtxError.InvalidChunkMagic { .. }
+        | EvtxError.InvalidChunkHeaderChecksum { .. }
+        | EvtxError.InvalidChunkRecordsChecksum { .. }
+        | EvtxError.InvalidFreeSpaceOffset { .. }
+        | EvtxError.InvalidRecordMagic { .. }
+        | EvtxError.InvalidRecordSize { .. }
+        | EvtxError.RecordSizeMismatch { .. }
+        | EvtxError.InvalidToken { .. }
+        | EvtxError.InvalidValueType { .. }
+        | EvtxError.InvalidXmlName { .. }
+        | EvtxError.InvalidUtf16 { .. }
+        | EvtxError.InvalidBinXmlStructure { .. }
+        | EvtxError.OffsetOutOfBounds { .. }
+        | EvtxError.MaxDepthExceeded { .. }
+        | EvtxError.OutputLimitExceeded
+        | EvtxError.ChunkFull
+        | EvtxError.InvalidWriterInput => false,
+    }
+}
+
+test "fuzz_mutated_valid_evtx_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: EvtxWriter = EvtxWriter.new()
+    let tpl: TemplateDef = make_security_4624_template()
+    let ft: u64 = fields_to_filetime(2026u16, 7u8, 4u8, 12u8, 0u8, 0u8, 0u32)?
+    let v1: Vec<SubstValue> = make_4624_values(1u64, ft, "fuzz1")
+    let v2: Vec<SubstValue> = make_4624_values(2u64, ft + 1000u64, "fuzz2")
+    w.write_template_record(1u64, ft, tpl, v1.view_of())?
+    w.write_template_record(2u64, ft + 1000u64, tpl, v2.view_of())?
+    let base: Vec<u8> = w.finish()?
+
+    // Mutate bytes in header, chunk header, and record/BinXml region.
+    let mut_buf: Vec<u8> = base.clone()
+    let flips: u64 = 1u64 + t.pick(12u64)
+    let k: u64 = 0u64
+    while k < flips {
+        let zone: u8 = t.pick(3u64).to_u8()
+        let pos: u64 = match zone {
+            0u8 => t.pick(128u64),
+            1u8 => EVTX_FILE_HEADER_SIZE + t.pick(512u64),
+            _ => EVTX_FILE_HEADER_SIZE + 512u64 + t.pick(1889u64),
+        }
+        mut_buf[pos] = t.pick(256u64).to_u8()
+        k += 1u64
+    }
+    let _ = exercise_evtx_no_trap(mut_buf.view_of())
+    assert mut_buf.len() == base.len()
+}
+
+test "fuzz_arbitrary_random_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(257u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let _ = exercise_evtx_no_trap(buf.view_of())
+    assert !try_chunk_parse_no_trap(buf.view_of())
+}

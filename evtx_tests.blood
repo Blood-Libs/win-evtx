@@ -1,0 +1,982 @@
+/// Comprehensive unit and round-trip tests for `win_evtx`:
+/// IEEE CRC-32, 4 KiB FileHeader, 64 KiB ChunkHeader + inline tables, EventRecord framing,
+/// FILETIME/SYSTEMTIME/GUID/SID, all BinXml tokens (`0x00..0x0F`), all value types
+/// (`0x00..0x21` + arrays `0x80`), template reuse, DependencyId/OptionalSubstitution,
+/// XML escaping, multi-chunk rollover, corruption handling, and anti-recursion (`MAX_DEPTH`).
+namespace win_evtx
+
+/// Build a standard Windows Security Log Event 4624 template matching `evtx 0.18.0` XML output.
+priv fn make_security_4624_template() -> TemplateDef {
+    let g: Guid = Guid.parse_str("54849625-5478-4994-A5BA-3E3B0328C30D") ?? Guid {
+        data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8],
+    }
+    let t: TemplateDef = TemplateDef.new(g)
+    // <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    t.open("Event", true)
+    t.attr("xmlns", false)
+    t.value_str("http://schemas.microsoft.com/win/2004/08/events/event", false)
+    t.close_start()
+    //   <System>
+    t.open("System", false)
+    t.close_start()
+    //     <Provider Name="%0" Guid="%1"/>
+    t.open("Provider", true)
+    t.attr("Name", true)
+    t.subst(0u16, VAL_STRING)
+    t.attr("Guid", false)
+    t.subst(1u16, VAL_GUID)
+    t.close_empty()
+    //     <EventID>%2</EventID>
+    t.elem_subst("EventID", 2u16, VAL_UINT16)
+    //     <Version>%3</Version>
+    t.elem_subst("Version", 3u16, VAL_UINT8)
+    //     <Level>%4</Level>
+    t.elem_subst("Level", 4u16, VAL_UINT8)
+    //     <Keywords>%5</Keywords>
+    t.elem_subst("Keywords", 5u16, VAL_HEX_INT64)
+    //     <TimeCreated SystemTime="%6"/>
+    t.open("TimeCreated", true)
+    t.attr("SystemTime", false)
+    t.subst(6u16, VAL_FILETIME)
+    t.close_empty()
+    //     <EventRecordID>%7</EventRecordID>
+    t.elem_subst("EventRecordID", 7u16, VAL_UINT64)
+    //     <Correlation ActivityID="%8"/> (optional attribute)
+    t.open("Correlation", true)
+    t.attr("ActivityID", false)
+    t.opt_subst(8u16, VAL_GUID)
+    t.close_empty()
+    //     <Execution ProcessID="%9" ThreadID="%10"/>
+    t.open("Execution", true)
+    t.attr("ProcessID", true)
+    t.subst(9u16, VAL_UINT32)
+    t.attr("ThreadID", false)
+    t.subst(10u16, VAL_UINT32)
+    t.close_empty()
+    //     <Channel>%11</Channel>
+    t.elem_subst("Channel", 11u16, VAL_STRING)
+    //     <Computer>%12</Computer>
+    t.elem_subst("Computer", 12u16, VAL_STRING)
+    //     <Security UserID="%13"/>
+    t.open("Security", true)
+    t.attr("UserID", false)
+    t.opt_subst(13u16, VAL_SID)
+    t.close_empty()
+    t.end_element() // </System>
+    //   <EventData>
+    t.open("EventData", false)
+    t.close_start()
+    t.data_named_subst("TargetUserName", 14u16, VAL_STRING)
+    t.data_named_subst("LogonType", 15u16, VAL_UINT32)
+    t.data_named_subst("Status", 16u16, VAL_HEX_INT32)
+    t.end_element() // </EventData>
+    t.end_element() // </Event>
+    t
+}
+
+priv fn make_4624_values(rec_id: u64, ft: u64, user: str) -> Vec<SubstValue> {
+    let prov_guid: Guid = Guid.parse_str("54849625-5478-4994-A5BA-3E3B0328C30D") ?? Guid {
+        data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8],
+    }
+    let subs: Vec<u32> = Vec.with_capacity<u32>(5u64)
+    subs.push(21u32)
+    subs.push(3776380004u32)
+    subs.push(1005456608u32)
+    subs.push(3524014338u32)
+    subs.push(500u32)
+
+    let vals: Vec<SubstValue> = Vec.with_capacity<SubstValue>(17u64)
+    vals.push(.String { value: "Microsoft-Windows-Security-Auditing" })
+    vals.push(.Guid { value: prov_guid })
+    vals.push(.UInt16 { value: 4624u16 })
+    vals.push(.UInt8 { value: 2u8 })
+    vals.push(.UInt8 { value: 0u8 })
+    vals.push(.HexInt64 { value: 0x8020_0000_0000_0000u64 })
+    vals.push(.FileTime { value: ft })
+    vals.push(.UInt64 { value: rec_id })
+    vals.push(.Null) // optional ActivityID omitted -> <Correlation/>
+    vals.push(.UInt32 { value: 684u32 })
+    vals.push(.UInt32 { value: 1420u32 })
+    vals.push(.String { value: "Security" })
+    vals.push(.String { value: "DC01.corp.local" })
+    vals.push(.Sid { revision: 1u8, authority: 5u64, sub_authorities: subs })
+    vals.push(.String { value: user.clone() })
+    vals.push(.UInt32 { value: 3u32 })
+    vals.push(.HexInt32 { value: 0x0u32 })
+    vals
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let i: u64 = 0u64
+    let limit: u64 = hlen - nlen
+    while i <= limit {
+        let j: u64 = 0u64
+        let eq: bool = true
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                eq = false
+                break
+            }
+            j += 1u64
+        }
+        if eq {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Bit-by-bit reference IEEE CRC-32 to cross-check slicing-by-4 table implementation.
+priv fn crc32_ieee_ref(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let b: u32 = 0u32
+        while b < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32_IEEE_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+            b += 1u32
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+// ---------------------------------------------------------------------------
+// 1. IEEE CRC-32 Tests
+// ---------------------------------------------------------------------------
+
+test "crc32_ieee_check_vector_and_streaming_parity" {
+    assert crc32_ieee([]) == 0x0000_0000u32
+    let check_bytes: [u8; 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8] // "123456789"
+    assert crc32_ieee(check_bytes) == 0xCBF4_3926u32
+    assert crc32_ieee_ref(check_bytes) == 0xCBF4_3926u32
+
+    // Split across unaligned boundaries.
+    let c: Crc32Ieee = Crc32Ieee.new()
+    c.update(check_bytes[0u64..3u64])
+    c.update_u8(check_bytes[3u64])
+    c.update(check_bytes[4u64..9u64])
+    assert c.finalize() == 0xCBF4_3926u32
+
+    // Verify slicing-by-4 vs bit-by-bit reference for all lengths 0..64.
+    let buf: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let len: u64 = 0u64
+    while len <= 64u64 {
+        assert crc32_ieee(buf.view_of()) == crc32_ieee_ref(buf.view_of())
+        buf.push(((len * 37u64 + 13u64) & 0xFFu64).to_u8())
+        len += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. File Header Tests
+// ---------------------------------------------------------------------------
+
+test "file_header_parse_flags_crc32_and_corruption" {
+    let hdr_in: EvtxFileHeader = EvtxFileHeader {
+        first_chunk_number: 0u64,
+        last_chunk_number: 2u64,
+        next_record_identifier: 241u64,
+        header_size: 128u32,
+        minor_version: 1u16,
+        major_version: 3u16,
+        header_block_size: 4096u16,
+        chunk_count: 3u16,
+        flags: HEADER_FLAG_DIRTY | HEADER_FLAG_FULL,
+        checksum: 0u32,
+        computed_checksum: 0u32,
+    }
+    let block: [u8; 4096] = [0u8; 4096]
+    write_file_header_block(hdr_in, mut block)?
+
+    let parsed: EvtxFileHeader = EvtxFileHeader.parse_strict(block)?
+    assert parsed.first_chunk_number == 0u64
+    assert parsed.last_chunk_number == 2u64
+    assert parsed.next_record_identifier == 241u64
+    assert parsed.header_size == 128u32
+    assert parsed.minor_version == 1u16
+    assert parsed.major_version == 3u16
+    assert parsed.header_block_size == 4096u16
+    assert parsed.chunk_count == 3u16
+    assert parsed.is_dirty()
+    assert parsed.is_full()
+    assert !parsed.has_no_crc32()
+    assert parsed.validate_checksum()
+    assert parsed.checksum == parsed.computed_checksum
+
+    // Corrupt a byte inside the CRC-covered prefix [0..120].
+    block[24u64] = block[24u64] ^ 1u8
+    let lenient: EvtxFileHeader = EvtxFileHeader.parse(block)?
+    assert !lenient.validate_checksum()
+    let strict_failed: bool = (EvtxFileHeader.parse_strict(block) catch {
+        EvtxError.InvalidFileHeaderChecksum { .. } => {
+            EvtxFileHeader {
+                first_chunk_number: 999u64, last_chunk_number: 0u64,
+                next_record_identifier: 0u64, header_size: 0u32,
+                minor_version: 0u16, major_version: 0u16,
+                header_block_size: 0u16, chunk_count: 0u16,
+                flags: 0u32, checksum: 0u32, computed_checksum: 0u32,
+            }
+        }
+        _ => { assert false; lenient }
+    }).first_chunk_number == 999u64
+    assert strict_failed
+
+    // Setting NO_CRC32 allows header validation to succeed even with mismatched stored CRC.
+    std.bytes.store_u32_le_slice(mut block, 120u64, HEADER_FLAG_NO_CRC32)
+    let no_crc: EvtxFileHeader = EvtxFileHeader.parse_strict(block)?
+    assert no_crc.has_no_crc32()
+    assert no_crc.validate_checksum()
+
+    // Corrupt magic.
+    block[0u64] = 88u8
+    let bad_magic: bool = false
+    let _ = EvtxFileHeader.parse(block) catch {
+        EvtxError.InvalidFileMagic => {
+            bad_magic = true
+            lenient
+        }
+        _ => { assert false; lenient }
+    }
+    assert bad_magic
+
+    // Truncated buffer (< 128B).
+    let truncated_err: bool = false
+    let _ = EvtxFileHeader.parse(block[0u64..64u64]) catch {
+        EvtxError.Truncated { .. } => {
+            truncated_err = true
+            lenient
+        }
+        _ => { assert false; lenient }
+    }
+    assert truncated_err
+}
+
+// ---------------------------------------------------------------------------
+// 3. Chunk Header, CRC-32, String & Template Tables
+// ---------------------------------------------------------------------------
+
+test "chunk_header_crc32_tables_and_corruptions" {
+    let w: EvtxWriter = EvtxWriter.new()
+    let tpl: TemplateDef = make_security_4624_template()
+    let ft: u64 = fields_to_filetime(2026u16, 12u8, 31u8, 12u8, 30u8, 45u8, 1234567u32)?
+    let v1: Vec<SubstValue> = make_4624_values(1u64, ft, "alice")
+    let v2: Vec<SubstValue> = make_4624_values(2u64, ft + 10_000_000u64, "bob")
+    w.write_template_record(1u64, ft, tpl, v1.view_of())?
+    w.write_template_record(2u64, ft + 10_000_000u64, tpl, v2.view_of())?
+    let evtx_bytes: Vec<u8> = w.finish()?
+    assert evtx_bytes.len() == EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE
+
+    let fv: EvtxFileView = EvtxFileView.parse_strict(evtx_bytes.view_of())?
+    assert fv.header.chunk_count == 1u16
+    assert fv.header.next_record_identifier == 3u64
+
+    let c0: EvtxChunkView = fv.chunk_at_strict(0u64)?
+    let ch: EvtxChunkHeader = c0.header()
+    assert ch.first_event_record_number == 1u64
+    assert ch.last_event_record_number == 2u64
+    assert ch.first_event_record_id == 1u64
+    assert ch.last_event_record_id == 2u64
+    assert ch.header_size == 128u32
+    assert ch.free_space_offset > 512u32
+    assert c0.validate_header_checksum()
+    assert c0.validate_records_checksum()
+
+    // Confirm inline string and template tables are populated.
+    let non_zero_str_buckets: u64 = 0u64
+    let si: u64 = 0u64
+    while si < 64u64 {
+        if ch.common_string_offsets[si] != 0u32 {
+            non_zero_str_buckets += 1u64
+            let entry: ChunkNameView = read_chunk_name_entry(c0.data, ch.common_string_offsets[si])?
+            assert entry.char_count > 0u16
+        }
+        si += 1u64
+    }
+    assert non_zero_str_buckets >= 10u64
+
+    let non_zero_tpl_buckets: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < 32u64 {
+        if ch.template_offsets[ti] != 0u32 {
+            non_zero_tpl_buckets += 1u64
+        }
+        ti += 1u64
+    }
+    assert non_zero_tpl_buckets == 1u64
+
+    // Corrupt header bytes [128..512] (covered by chunk header CRC-32).
+    let bad_hdr: Vec<u8> = evtx_bytes.clone()
+    bad_hdr[EVTX_FILE_HEADER_SIZE + 200u64] = bad_hdr[EVTX_FILE_HEADER_SIZE + 200u64] ^ 0xFFu8
+    let bad_hdr_fv: EvtxFileView = EvtxFileView.parse_strict(bad_hdr.view_of())?
+    let hdr_crc_err: bool = false
+    let _ = bad_hdr_fv.chunk_at_strict(0u64) catch {
+        EvtxError.InvalidChunkHeaderChecksum { .. } => { hdr_crc_err = true; c0 }
+        _ => { assert false; c0 }
+    }
+    assert hdr_crc_err
+
+    // Corrupt record data byte (covered by chunk records CRC-32).
+    let bad_rec: Vec<u8> = evtx_bytes.clone()
+    bad_rec[EVTX_FILE_HEADER_SIZE + 520u64] = bad_rec[EVTX_FILE_HEADER_SIZE + 520u64] ^ 1u8
+    let bad_rec_fv: EvtxFileView = EvtxFileView.parse_strict(bad_rec.view_of())?
+    let rec_crc_err: bool = false
+    let _ = bad_rec_fv.chunk_at_strict(0u64) catch {
+        EvtxError.InvalidChunkRecordsChecksum { .. } => { rec_crc_err = true; c0 }
+        _ => { assert false; c0 }
+    }
+    assert rec_crc_err
+}
+
+// ---------------------------------------------------------------------------
+// 4. Event Record Framing, Trailing Size Symmetry, Zero-Chunk Skip & Wrap Order
+// ---------------------------------------------------------------------------
+
+test "record_size_copy_symmetry_zero_chunk_skip_and_wrap_order" {
+    let w: EvtxWriter = EvtxWriter.new()
+    let tpl: TemplateDef = make_security_4624_template()
+    let ft: u64 = fields_to_filetime(2026u16, 6u8, 15u8, 8u8, 0u8, 0u8, 0u32)?
+    let v1: Vec<SubstValue> = make_4624_values(100u64, ft, "newer")
+    w.write_template_record(100u64, ft, tpl, v1.view_of())?
+    w.finish_chunk()
+    let v2: Vec<SubstValue> = make_4624_values(10u64, ft, "older")
+    w.write_template_record(10u64, ft, tpl, v2.view_of())?
+    let raw: Vec<u8> = w.finish()?
+
+    // Insert an all-zero empty chunk between chunk 0 (ID 100) and chunk 1 (ID 10).
+    let wrapped: std.bytes.Bytes = std.bytes.Bytes.with_capacity(EVTX_FILE_HEADER_SIZE + 3u64 * EVTX_CHUNK_SIZE)
+    wrapped.push_bytes(raw.view_of()[0u64..EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE])
+    let zeros: Vec<u8> = Vec.with_capacity<u8>(EVTX_CHUNK_SIZE)
+    let zi: u64 = 0u64
+    while zi < EVTX_CHUNK_SIZE {
+        zeros.push(0u8)
+        zi += 1u64
+    }
+    wrapped.push_bytes(zeros.view_of())
+    wrapped.push_bytes(raw.view_of()[EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE..raw.len()])
+
+    let fv: EvtxFileView = EvtxFileView.parse(wrapped.view_of())?
+    assert fv.oldest_chunk_index() == 2u64
+
+    // OrderedChunkIter starts at oldest (slot 2, ID 10), wraps to slot 0 (ID 100), skipping all-zero slot 1.
+    let oit: OrderedChunkIter = fv.chunks_in_record_order(true)
+    let .Some(first_c) = oit.next()? else { assert false; return }
+    assert first_c.chunk_index == 2u64
+    assert first_c.meta.first_event_record_id == 10u64
+    let .Some(second_c) = oit.next()? else { assert false; return }
+    assert second_c.chunk_index == 0u64
+    assert second_c.meta.first_event_record_id == 100u64
+    assert oit.next()? is .None
+
+    // Break trailing size_copy in chunk 0 record -> records_strict rejects with RecordSizeMismatch.
+    let broken: Vec<u8> = raw.clone()
+    let rec0_size: u32 = std.bytes.load_u32_le(broken.view_of(), EVTX_FILE_HEADER_SIZE + 516u64)
+    let tail_off: u64 = EVTX_FILE_HEADER_SIZE + 512u64 + rec0_size.to_u64() - 4u64
+    broken[tail_off] = broken[tail_off] ^ 1u8
+    let bfv: EvtxFileView = EvtxFileView.parse(broken.view_of())?
+    let bc0: EvtxChunkView = bfv.chunk_at(0u64)?
+    let rit: RecordIter = bc0.records_strict()
+    let got_mismatch: bool = false
+    let _ = rit.next() catch {
+        EvtxError.RecordSizeMismatch { .. } => { got_mismatch = true; .None }
+        _ => { assert false; .None }
+    }
+    assert got_mismatch
+}
+
+// ---------------------------------------------------------------------------
+// 5. FILETIME, SYSTEMTIME, GUID, and SID Tests
+// ---------------------------------------------------------------------------
+
+test "filetime_and_systime_exact_iso8601_utc" {
+    assert format_filetime_iso8601(0u64) == "1601-01-01T00:00:00Z"
+    let unix_epoch_ft: u64 = 116_444_736_000_000_000u64
+    assert format_filetime_iso8601(unix_epoch_ft) == "1970-01-01T00:00:00Z"
+    let (u_sec, u_ns): (i64, u32) = filetime_to_saturating_unix_secs_nanos(unix_epoch_ft)
+    assert u_sec == 0i64 && u_ns == 0u32
+
+    // Leap days & century boundaries.
+    let ft_1904: u64 = fields_to_filetime(1904u16, 2u8, 29u8, 23u8, 59u8, 59u8, 9_999_999u32)?
+    assert format_filetime_iso8601(ft_1904) == "1904-02-29T23:59:59.9999999Z"
+    let ft_2000: u64 = fields_to_filetime(2000u16, 2u8, 29u8, 0u8, 0u8, 0u8, 500_000u32)?
+    assert format_filetime_iso8601(ft_2000) == "2000-02-29T00:00:00.05Z"
+    let ft_2100: u64 = fields_to_filetime(2100u16, 2u8, 28u8, 12u8, 0u8, 0u8, 0u32)?
+    assert format_filetime_iso8601(ft_2100 + FILETIME_TICKS_PER_DAY) == "2100-03-01T12:00:00Z"
+
+    // Windows 7-digit padded rendering.
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    format_filetime_windows_into(ft_2000, mut b)
+    assert std.bytes.to_str(b.view_of())? == "2000-02-29T00:00:00.0500000Z"
+
+    // Overflow > i64::MAX renders all zeros (matching Windows & evtx 0.18.0).
+    let b_ov: std.bytes.Bytes = std.bytes.Bytes.new()
+    format_filetime_windows_into(0x8000_0000_0000_0000u64, mut b_ov)
+    assert std.bytes.to_str(b_ov.view_of())? == "0000-00-00T00:00:00.0000000Z"
+    assert filetime_to_unix_secs_nanos(0x8000_0000_0000_0000u64) is .None
+
+    // SysTime valid vs invalid.
+    let st_ok: SysTime = SysTime {
+        year: 2019u16, month: 3u16, day_of_week: 5u16, day: 1u16,
+        hour: 12u16, minute: 34u16, second: 56u16, milliseconds: 789u16,
+    }
+    assert st_ok.is_valid()
+    let st_bytes: [u8; 16] = st_ok.to_bytes()
+    let st_parsed: SysTime = SysTime.parse(st_bytes)?
+    assert st_parsed == st_ok
+    let b_st: std.bytes.Bytes = std.bytes.Bytes.new()
+    format_datetime_windows_into(st_parsed.to_fields(), mut b_st)
+    assert std.bytes.to_str(b_st.view_of())? == "2019-03-01T12:34:56.7890000Z"
+
+    let st_bad: SysTime = SysTime {
+        year: 2019u16, month: 2u16, day_of_week: 0u16, day: 29u16,
+        hour: 0u16, minute: 0u16, second: 0u16, milliseconds: 0u16,
+    }
+    assert !st_bad.is_valid()
+    let b_st_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    format_datetime_windows_into(st_bad.to_fields(), mut b_st_bad)
+    assert std.bytes.to_str(b_st_bad.view_of())? == "1601-01-01T00:00:00.0000000Z"
+}
+
+test "guid_mixed_endian_and_sid_formatting" {
+    let raw: [u8; 16] = [
+        0x25u8, 0x96u8, 0x84u8, 0x54u8, 0x78u8, 0x54u8, 0x94u8, 0x49u8,
+        0xA5u8, 0xBAu8, 0x3Eu8, 0x3Bu8, 0x03u8, 0x28u8, 0xC3u8, 0x0Du8,
+    ]
+    let g: Guid = Guid.from_bytes(raw)?
+    let bu: std.bytes.Bytes = std.bytes.Bytes.new()
+    g.format_upper_into(mut bu)
+    assert std.bytes.to_str(bu.view_of())? == "54849625-5478-4994-A5BA-3E3B0328C30D"
+    let bl: std.bytes.Bytes = std.bytes.Bytes.new()
+    g.format_braced_lower_into(mut bl)
+    assert std.bytes.to_str(bl.view_of())? == "{54849625-5478-4994-a5ba-3e3b0328c30d}"
+    assert Guid.parse_str("{54849625-5478-4994-a5ba-3e3b0328c30d}") == .Some(g)
+    assert Guid.parse_str("54849625-5478-4994-A5BA-3E3B0328C30D") == .Some(g)
+    assert Guid.parse_str("{bad-guid}") is .None
+
+    let sid_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_sid_into(1u8, 5u64, [21u32, 3776380004u32, 1005456608u32, 3524014338u32, 500u32], mut sid_buf)?
+    let (sv, used): (SidView, u64) = SidView.parse(sid_buf.view_of())?
+    assert used == 28u64
+    assert sv.revision() == 1u8
+    assert sv.identifier_authority() == 5u64
+    assert sv.sub_authority_count() == 5u8
+    assert sv.sub_authority(4u64)? == 500u32
+    let sid_txt: std.bytes.Bytes = std.bytes.Bytes.new()
+    sv.format_into(mut sid_txt)
+    assert std.bytes.to_str(sid_txt.view_of())? == "S-1-5-21-3776380004-1005456608-3524014338-500"
+}
+
+// ---------------------------------------------------------------------------
+// 6. Exact XML Rendering Parity vs evtx 0.18.0 (Indented & Compact)
+// ---------------------------------------------------------------------------
+
+test "security_4624_template_reuse_exact_xml_indented_and_compact" {
+    let w: EvtxWriter = EvtxWriter.new()
+    let tpl: TemplateDef = make_security_4624_template()
+    let ft: u64 = fields_to_filetime(2026u16, 10u8, 27u8, 21u8, 27u8, 54u8, 7395325u32)?
+    let v1: Vec<SubstValue> = make_4624_values(1u64, ft, "alice & <admin>")
+    let v2: Vec<SubstValue> = make_4624_values(2u64, ft + 10_000_000u64, "bob")
+    w.write_template_record(1u64, ft, tpl, v1.view_of())?
+    w.write_template_record(2u64, ft + 10_000_000u64, tpl, v2.view_of())?
+    let raw: Vec<u8> = w.finish()?
+
+    let fv: EvtxFileView = EvtxFileView.parse_strict(raw.view_of())?
+    let c0: EvtxChunkView = fv.chunk_at_strict(0u64)?
+    let rit: RecordIter = c0.records_strict()
+    let .Some(r1) = rit.next()? else { assert false; return }
+    let .Some(r2) = rit.next()? else { assert false; return }
+    assert rit.next()? is .None
+
+    let xml1: str = render_record_xml(r1)?
+    let expected1: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    expected1.push("<Event xmlns=\"http://schemas.microsoft.com/win/2004/08/events/event\">\n")
+    expected1.push("  <System>\n")
+    expected1.push("    <Provider Name=\"Microsoft-Windows-Security-Auditing\" Guid=\"{54849625-5478-4994-a5ba-3e3b0328c30d}\"/>\n")
+    expected1.push("    <EventID>4624</EventID>\n")
+    expected1.push("    <Version>2</Version>\n")
+    expected1.push("    <Level>0</Level>\n")
+    expected1.push("    <Keywords>0x8020000000000000</Keywords>\n")
+    expected1.push("    <TimeCreated SystemTime=\"2026-10-27T21:27:54.7395325Z\"/>\n")
+    expected1.push("    <EventRecordID>1</EventRecordID>\n")
+    expected1.push("    <Correlation/>\n")
+    expected1.push("    <Execution ProcessID=\"684\" ThreadID=\"1420\"/>\n")
+    expected1.push("    <Channel>Security</Channel>\n")
+    expected1.push("    <Computer>DC01.corp.local</Computer>\n")
+    expected1.push("    <Security UserID=\"S-1-5-21-3776380004-1005456608-3524014338-500\"/>\n")
+    expected1.push("  </System>\n")
+    expected1.push("  <EventData>\n")
+    expected1.push("    <Data Name=\"TargetUserName\">alice &amp; &lt;admin&gt;</Data>\n")
+    expected1.push("    <Data Name=\"LogonType\">3</Data>\n")
+    expected1.push("    <Data Name=\"Status\">0x0</Data>\n")
+    expected1.push("  </EventData>\n")
+    expected1.push("</Event>\n")
+    assert xml1 == expected1
+
+    let xml2_compact: str = render_record_xml_with(r2, RenderOptions.compact())?
+    assert str_contains(xml2_compact, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Event xmlns=")
+    assert str_contains(xml2_compact, "<EventRecordID>2</EventRecordID>")
+    assert str_contains(xml2_compact, "<Data Name=\"TargetUserName\">bob</Data><Data Name=\"LogonType\">3</Data><Data Name=\"Status\">0x0</Data></EventData></Event>")
+}
+
+// ---------------------------------------------------------------------------
+// 7. All BinXml Scalar Value Types (`0x00..0x21`)
+// ---------------------------------------------------------------------------
+
+test "all_binxml_scalar_value_types_roundtrip" {
+    let g: Guid = Guid.parse_str("11223344-5566-7788-99AA-BBCCDDEEFF00") ?? Guid {
+        data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8],
+    }
+    let t: TemplateDef = TemplateDef.new(g)
+    t.open("Types", false)
+    t.close_start()
+    t.elem_subst("VNull", 0u16, VAL_NULL)
+    t.elem_subst("VStr", 1u16, VAL_STRING)
+    t.elem_subst("VAnsi", 2u16, VAL_ANSI_STRING)
+    t.elem_subst("VI8", 3u16, VAL_INT8)
+    t.elem_subst("VU8", 4u16, VAL_UINT8)
+    t.elem_subst("VI16", 5u16, VAL_INT16)
+    t.elem_subst("VU16", 6u16, VAL_UINT16)
+    t.elem_subst("VI32", 7u16, VAL_INT32)
+    t.elem_subst("VU32", 8u16, VAL_UINT32)
+    t.elem_subst("VI64", 9u16, VAL_INT64)
+    t.elem_subst("VU64", 10u16, VAL_UINT64)
+    t.elem_subst("VF32", 11u16, VAL_REAL32)
+    t.elem_subst("VF64", 12u16, VAL_REAL64)
+    t.elem_subst("VBoolT", 13u16, VAL_BOOL)
+    t.elem_subst("VBoolF", 14u16, VAL_BOOL)
+    t.elem_subst("VBoolMask", 15u16, VAL_BOOL)
+    t.elem_subst("VBin", 16u16, VAL_BINARY)
+    t.elem_subst("VGuid", 17u16, VAL_GUID)
+    t.elem_subst("VSizeT32", 18u16, VAL_SIZE_T)
+    t.elem_subst("VSizeT64", 19u16, VAL_SIZE_T)
+    t.elem_subst("VFt", 20u16, VAL_FILETIME)
+    t.elem_subst("VSt", 21u16, VAL_SYSTIME)
+    t.elem_subst("VSid", 22u16, VAL_SID)
+    t.elem_subst("VHex32", 23u16, VAL_HEX_INT32)
+    t.elem_subst("VHex64", 24u16, VAL_HEX_INT64)
+    t.end_element()
+
+    // Windows-1252: 0x80 (Euro), 0x93/0x94 (smart quotes), 'a', NUL, 'b'
+    let ansi: Vec<u8> = Vec.with_capacity<u8>(6u64)
+    ansi.push(0x80u8)
+    ansi.push(97u8)
+    ansi.push(0u8)
+    ansi.push(98u8)
+    ansi.push(0u8)
+
+    let bin: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    bin.push(0xDEu8)
+    bin.push(0xADu8)
+    bin.push(0xBEu8)
+    bin.push(0xEFu8)
+
+    let sid_subs: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    sid_subs.push(18u32)
+
+    let ft: u64 = fields_to_filetime(2026u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6789000u32)?
+    let st: SysTime = SysTime {
+        year: 2025u16, month: 11u16, day_of_week: 2u16, day: 18u16,
+        hour: 9u16, minute: 8u16, second: 7u16, milliseconds: 42u16,
+    }
+
+    let vals: Vec<SubstValue> = Vec.with_capacity<SubstValue>(25u64)
+    vals.push(.Null)
+    vals.push(.String { value: "café 日本 😀 <\"'>" })
+    vals.push(.AnsiString { value: ansi })
+    vals.push(.Int8 { value: -42i8 })
+    vals.push(.UInt8 { value: 250u8 })
+    vals.push(.Int16 { value: -12345i16 })
+    vals.push(.UInt16 { value: 54321u16 })
+    vals.push(.Int32 { value: -2_000_000_000i32 })
+    vals.push(.UInt32 { value: 3_500_000_000u32 })
+    vals.push(.Int64 { value: -9_000_000_000_000i64 })
+    vals.push(.UInt64 { value: 18_000_000_000_000u64 })
+    vals.push(.Real32 { value: 1.5f32 })
+    vals.push(.Real64 { value: -2.25f64 })
+    vals.push(.Bool { value: true })
+    vals.push(.Bool { value: false })
+    vals.push(.BoolRaw { raw: 42i32 })
+    vals.push(.Binary { value: bin })
+    vals.push(.Guid { value: g })
+    vals.push(.SizeT32 { value: 0x1A2Bu32 })
+    vals.push(.SizeT64 { value: 0x1_0000_000Fu64 })
+    vals.push(.FileTime { value: ft })
+    vals.push(.SysTime { value: st })
+    vals.push(.Sid { revision: 1u8, authority: 5u64, sub_authorities: sid_subs })
+    vals.push(.HexInt32 { value: 0xCAFEu32 })
+    vals.push(.HexInt64 { value: 0x1234_5678_9ABCu64 })
+
+    let w: EvtxWriter = EvtxWriter.new()
+    w.write_template_record(1u64, ft, t, vals.view_of())?
+    let raw: Vec<u8> = w.finish()?
+
+    let fv: EvtxFileView = EvtxFileView.parse_strict(raw.view_of())?
+    let c0: EvtxChunkView = fv.chunk_at_strict(0u64)?
+    let rit: RecordIter = c0.records_strict()
+    let .Some(rec) = rit.next()? else { assert false; return }
+    let xml: str = render_record_xml(rec)?
+
+    assert str_contains(xml, "<VNull></VNull>")
+    assert str_contains(xml, "<VStr>café 日本 😀 &lt;\"'&gt;</VStr>")
+    assert str_contains(xml, "<VAnsi>€ab</VAnsi>")
+    assert str_contains(xml, "<VI8>-42</VI8>")
+    assert str_contains(xml, "<VU8>250</VU8>")
+    assert str_contains(xml, "<VI16>-12345</VI16>")
+    assert str_contains(xml, "<VU16>54321</VU16>")
+    assert str_contains(xml, "<VI32>-2000000000</VI32>")
+    assert str_contains(xml, "<VU32>3500000000</VU32>")
+    assert str_contains(xml, "<VI64>-9000000000000</VI64>")
+    assert str_contains(xml, "<VU64>18000000000000</VU64>")
+    assert str_contains(xml, "<VF32>1.5</VF32>")
+    assert str_contains(xml, "<VF64>-2.25</VF64>")
+    assert str_contains(xml, "<VBoolT>true</VBoolT>")
+    assert str_contains(xml, "<VBoolF>false</VBoolF>")
+    assert str_contains(xml, "<VBoolMask>42</VBoolMask>")
+    assert str_contains(xml, "<VBin>DEADBEEF</VBin>")
+    assert str_contains(xml, "<VGuid>{11223344-5566-7788-99aa-bbccddeeff00}</VGuid>")
+    assert str_contains(xml, "<VSizeT32>0x1a2b</VSizeT32>")
+    assert str_contains(xml, "<VSizeT64>0x10000000f</VSizeT64>")
+    assert str_contains(xml, "<VFt>2026-01-02T03:04:05.6789000Z</VFt>")
+    assert str_contains(xml, "<VSt>2025-11-18T09:08:07.0420000Z</VSt>")
+    assert str_contains(xml, "<VSid>S-1-5-18</VSid>")
+    assert str_contains(xml, "<VHex32>0xcafe</VHex32>")
+    assert str_contains(xml, "<VHex64>0x123456789abc</VHex64>")
+}
+
+// ---------------------------------------------------------------------------
+// 8. Array Substitutions, DependencyId, OptionalSubstitution, Special Tokens
+// ---------------------------------------------------------------------------
+
+test "array_substitutions_expand_containing_element" {
+    let g: Guid = Guid.parse_str("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE") ?? Guid {
+        data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8],
+    }
+    let t: TemplateDef = TemplateDef.new(g)
+    t.open("Batch", false)
+    t.close_start()
+    t.elem_subst("Item", 0u16, VAL_STRING | VAL_ARRAY_FLAG)
+    t.elem_subst("Port", 1u16, VAL_UINT32 | VAL_ARRAY_FLAG)
+    t.elem_subst("Flag", 2u16, VAL_HEX_INT32 | VAL_ARRAY_FLAG)
+    t.end_element()
+
+    let strs: Vec<str> = Vec.with_capacity<str>(3u64)
+    strs.push("alpha")
+    strs.push("")
+    strs.push("gamma")
+    let ports: Vec<u32> = Vec.with_capacity<u32>(2u64)
+    ports.push(80u32)
+    ports.push(443u32)
+    let flags: Vec<u32> = Vec.with_capacity<u32>(2u64)
+    flags.push(0x10u32)
+    flags.push(0xFFu32)
+
+    let vals: Vec<SubstValue> = Vec.with_capacity<SubstValue>(3u64)
+    vals.push(.StringArray { values: strs })
+    vals.push(.UInt32Array { values: ports })
+    vals.push(.HexInt32Array { values: flags })
+
+    let w: EvtxWriter = EvtxWriter.new()
+    w.write_template_record(1u64, 0u64, t, vals.view_of())?
+    let raw: Vec<u8> = w.finish()?
+
+    let fv: EvtxFileView = EvtxFileView.parse_strict(raw.view_of())?
+    let c0: EvtxChunkView = fv.chunk_at_strict(0u64)?
+    let rit: RecordIter = c0.records_strict()
+    let .Some(rec) = rit.next()? else { assert false; return }
+    let xml: str = render_record_xml_with(rec, RenderOptions.compact())?
+    let want: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    want.push("<Batch><Item>alpha</Item><Item></Item><Item>gamma</Item>")
+    want.push("<Port>80</Port><Port>443</Port>")
+    want.push("<Flag>0x10</Flag><Flag>0xff</Flag></Batch>")
+    assert xml == want
+}
+
+test "dependency_id_and_special_binxml_tokens_cdata_charref_entityref_pi" {
+    let g: Guid = Guid.parse_str("12345678-1234-1234-1234-123456789ABC") ?? Guid {
+        data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8],
+    }
+    let t: TemplateDef = TemplateDef.new(g)
+    t.open("Doc", true)
+    t.attr("Quoted", true)
+    t.value_str("a\"b'c&<d>", false)
+    t.attr("OptAttr", false)
+    t.opt_subst(0u16, VAL_STRING)
+    t.close_start()
+    // Element dependent on slot 0 (omitted when Null, shown when present).
+    t.open_dep("Conditional", false, 0u16)
+    t.close_start()
+    t.subst(0u16, VAL_STRING)
+    t.end_element()
+    // CDATA with ]]> splitting.
+    t.open("Raw", false)
+    t.close_start()
+    t.cdata("x]]>y", false)
+    t.end_element()
+    // EntityRef predefined + custom, CharRef valid + invalid.
+    t.open("Refs", false)
+    t.close_start()
+    t.entity_ref("amp", true)
+    t.entity_ref("custom", true)
+    t.char_ref(65u16, true)
+    t.char_ref(1u16, false)
+    t.end_element()
+    // Processing Instruction with `?>` escaping.
+    t.open("Proc", false)
+    t.close_start()
+    t.pi_target("my-pi")
+    t.pi_data("a?>b")
+    t.end_element()
+    t.end_element()
+
+    let w: EvtxWriter = EvtxWriter.new()
+    let v_null: Vec<SubstValue> = Vec.with_capacity<SubstValue>(1u64)
+    v_null.push(.Null)
+    let v_set: Vec<SubstValue> = Vec.with_capacity<SubstValue>(1u64)
+    v_set.push(.String { value: "present" })
+    w.write_template_record(1u64, 0u64, t, v_null.view_of())?
+    w.write_template_record(2u64, 0u64, t, v_set.view_of())?
+    let raw: Vec<u8> = w.finish()?
+
+    let fv: EvtxFileView = EvtxFileView.parse_strict(raw.view_of())?
+    let c0: EvtxChunkView = fv.chunk_at_strict(0u64)?
+    let rit: RecordIter = c0.records_strict()
+    let .Some(r1) = rit.next()? else { assert false; return }
+    let .Some(r2) = rit.next()? else { assert false; return }
+
+    let xml1: str = render_record_xml(r1)?
+    assert str_contains(xml1, "Quoted=\"a&quot;b&apos;c&amp;&lt;d&gt;\"")
+    assert !str_contains(xml1, "OptAttr=")
+    assert !str_contains(xml1, "<Conditional>")
+    assert str_contains(xml1, "<Raw><![CDATA[x]]]]><![CDATA[>y]]></Raw>")
+    assert str_contains(xml1, "<Refs>&amp;&amp;custom;&#65;_</Refs>")
+    assert str_contains(xml1, "<Proc><?my-pi a? >b?></Proc>")
+
+    let xml2: str = render_record_xml(r2)?
+    assert str_contains(xml2, "OptAttr=\"present\"")
+    assert str_contains(xml2, "<Conditional>present</Conditional>")
+}
+
+// ---------------------------------------------------------------------------
+// 9. Nested BinXmlType & Multi-Chunk Rollover
+// ---------------------------------------------------------------------------
+
+test "nested_binxml_fragment_rendering" {
+    // Build a raw nested BinXml element `<Inner><Code>777</Code></Inner>` placed into
+    // a BinXmlType substitution slot (as Windows Security logs nest EventData templates).
+    // First create a chunk with a record that has a template slot of type VAL_BIN_XML
+    // pointing to a raw BinXml fragment using an already-interned name offset!
+    let g: Guid = Guid.parse_str("01020304-0506-0708-090A-0B0C0D0E0F10") ?? Guid {
+        data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8],
+    }
+    let t: TemplateDef = TemplateDef.new(g)
+    t.open("Outer", false)
+    t.close_start()
+    t.subst(0u16, VAL_BIN_XML)
+    t.end_element()
+
+    // First write record 1 with empty BinXml (must render as empty <Outer></Outer>).
+    let w: EvtxWriter = EvtxWriter.new()
+    let empty_binxml: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let v_empty: Vec<SubstValue> = Vec.with_capacity<SubstValue>(1u64)
+    v_empty.push(.BinXml { value: empty_binxml })
+    w.write_template_record(1u64, 0u64, t, v_empty.view_of())?
+    let raw1: Vec<u8> = w.finish()?
+
+    let fv1: EvtxFileView = EvtxFileView.parse_strict(raw1.view_of())?
+    let c1: EvtxChunkView = fv1.chunk_at_strict(0u64)?
+    let name_off: u32 = c1.common_string_offset((name_hash_str("Outer") & 63u16).to_u64())?
+    assert name_off >= 512u32
+    let rit1: RecordIter = c1.records_strict()
+    let .Some(rec1) = rit1.next()? else { assert false; return }
+    assert render_record_xml_with(rec1, RenderOptions.compact())?
+        == "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Outer></Outer>"
+
+    // Now build a record 2 with a real nested BinXml fragment reusing `name_off` (`Outer` as child).
+    let frag: std.bytes.Bytes = std.bytes.Bytes.new()
+    frag.push_byte(TOK_FRAGMENT_HEADER)
+    frag.push_byte(1u8)
+    frag.push_byte(1u8)
+    frag.push_byte(0u8)
+    frag.push_byte(TOK_OPEN_START_ELEMENT)
+    frag.push_u32_le(12u32) // data_size
+    frag.push_u32_le(name_off)
+    frag.push_byte(TOK_CLOSE_START_ELEMENT)
+    frag.push_byte(TOK_VALUE)
+    frag.push_byte(VAL_UINT32)
+    frag.push_u32_le(777u32)
+    frag.push_byte(TOK_END_ELEMENT)
+    frag.push_byte(TOK_EOF)
+
+    let w2: EvtxWriter = EvtxWriter.new()
+    let v_e2: Vec<SubstValue> = Vec.with_capacity<SubstValue>(1u64)
+    v_e2.push(.BinXml { value: Vec.with_capacity<u8>(0u64) })
+    let v_nested: Vec<SubstValue> = Vec.with_capacity<SubstValue>(1u64)
+    v_nested.push(.BinXml { value: frag.into_vec() })
+    w2.write_template_record(1u64, 0u64, t, v_e2.view_of())?
+    w2.write_template_record(2u64, 0u64, t, v_nested.view_of())?
+    let raw2: Vec<u8> = w2.finish()?
+
+    let fv2: EvtxFileView = EvtxFileView.parse_strict(raw2.view_of())?
+    let c2: EvtxChunkView = fv2.chunk_at_strict(0u64)?
+    let rit2: RecordIter = c2.records_strict()
+    let _ = rit2.next()?
+    let .Some(rec2) = rit2.next()? else { assert false; return }
+    assert render_record_xml(rec2)?
+        == "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Outer>\n  <Outer>777</Outer>\n</Outer>\n"
+}
+
+test "multi_chunk_rollover_and_crc32_verification" {
+    let w: EvtxWriter = EvtxWriter.new()
+    let tpl: TemplateDef = make_security_4624_template()
+    let base_ft: u64 = fields_to_filetime(2026u16, 5u8, 1u8, 0u8, 0u8, 0u8, 0u32)?
+
+    // Write 180 records across multiple chunks (forcing at least 1 rollover; also force chunk boundary).
+    let i: u64 = 1u64
+    while i <= 120u64 {
+        let vals: Vec<SubstValue> = make_4624_values(i, base_ft + i * 10_000_000u64, "svc_audit_user_account")
+        w.write_template_record(i, base_ft + i * 10_000_000u64, tpl, vals.view_of())?
+        if i == 40u64 || i == 80u64 {
+            w.finish_chunk()
+        }
+        i += 1u64
+    }
+    let raw: Vec<u8> = w.finish()?
+    assert raw.len() == EVTX_FILE_HEADER_SIZE + 3u64 * EVTX_CHUNK_SIZE
+
+    let fv: EvtxFileView = EvtxFileView.parse_strict(raw.view_of())?
+    assert fv.header.chunk_count == 3u16
+    assert fv.header.next_record_identifier == 121u64
+
+    let cit: ChunkIter = fv.chunks_strict()
+    let total_recs: u64 = 0u64
+    let scratch: RenderScratch = RenderScratch.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    loop {
+        let .Some(c) = cit.next()? else { break }
+        let rit: RecordIter = c.records_strict()
+        loop {
+            let .Some(rec) = rit.next()? else { break }
+            total_recs += 1u64
+            assert rec.event_record_id == total_recs
+            out.clear()
+            render_record_xml_with_scratch(rec, RenderOptions.default(), mut scratch, mut out)?
+            assert out.len() > 200u64
+        }
+    }
+    assert total_recs == 120u64
+}
+
+// ---------------------------------------------------------------------------
+// 10. Anti-Recursion (MAX_DEPTH) & Malformed BinXml Error Handling
+// ---------------------------------------------------------------------------
+
+test "anti_recursion_max_depth_and_malformed_binxml" {
+    // 1. Build a raw BinXml record with 40 nested elements (> MAX_DEPTH = 32) -> MaxDepthExceeded.
+    // First write a tiny chunk so we have a real valid chunk string entry at offset >= 512.
+    let g: Guid = Guid.parse_str("00112233-4455-6677-8899-AABBCCDDEEFF") ?? Guid {
+        data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8],
+    }
+    let seed_t: TemplateDef = TemplateDef.new(g)
+    seed_t.open("N", false)
+    seed_t.close_empty()
+    let w_seed: EvtxWriter = EvtxWriter.new()
+    w_seed.write_template_record(1u64, 0u64, seed_t, [])?
+    let seed_raw: Vec<u8> = w_seed.finish()?
+    let fv_seed: EvtxFileView = EvtxFileView.parse_strict(seed_raw.view_of())?
+    let c_seed: EvtxChunkView = fv_seed.chunk_at_strict(0u64)?
+    let n_off: u32 = c_seed.common_string_offset((name_hash_str("N") & 63u16).to_u64())?
+
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep.push_byte(TOK_FRAGMENT_HEADER)
+    deep.push_byte(1u8)
+    deep.push_byte(1u8)
+    deep.push_byte(0u8)
+    let d: u32 = 0u32
+    while d < 40u32 {
+        deep.push_byte(TOK_OPEN_START_ELEMENT)
+        deep.push_u32_le(0u32)
+        deep.push_u32_le(n_off)
+        deep.push_byte(TOK_CLOSE_START_ELEMENT)
+        d += 1u32
+    }
+    let e: u32 = 0u32
+    while e < 40u32 {
+        deep.push_byte(TOK_END_ELEMENT)
+        e += 1u32
+    }
+    deep.push_byte(TOK_EOF)
+
+    let w_deep: EvtxWriter = EvtxWriter.new()
+    w_deep.write_template_record(1u64, 0u64, seed_t, [])?
+    w_deep.write_raw_binxml_record(2u64, 0u64, deep.view_of())?
+    let deep_raw: Vec<u8> = w_deep.finish()?
+    let fv_d: EvtxFileView = EvtxFileView.parse_strict(deep_raw.view_of())?
+    let c_d: EvtxChunkView = fv_d.chunk_at_strict(0u64)?
+    let rit_d: RecordIter = c_d.records_strict()
+    let _ = rit_d.next()?
+    let .Some(rec_deep) = rit_d.next()? else { assert false; return }
+
+    let hit_depth: bool = false
+    let _ = render_record_xml(rec_deep) catch {
+        EvtxError.MaxDepthExceeded { .. } => { hit_depth = true; "" }
+        _ => { assert false; "" }
+    }
+    assert hit_depth
+
+    // 2. Invalid BinXml token byte -> InvalidToken.
+    let w_bad: EvtxWriter = EvtxWriter.new()
+    w_bad.write_raw_binxml_record(1u64, 0u64, [TOK_FRAGMENT_HEADER, 1u8, 1u8, 0u8, 0x7Fu8])?
+    let bad_raw: Vec<u8> = w_bad.finish()?
+    let fv_b: EvtxFileView = EvtxFileView.parse_strict(bad_raw.view_of())?
+    let c_b: EvtxChunkView = fv_b.chunk_at_strict(0u64)?
+    let rit_b: RecordIter = c_b.records_strict()
+    let .Some(rec_bad) = rit_b.next()? else { assert false; return }
+    let hit_tok: bool = false
+    let _ = render_record_xml(rec_bad) catch {
+        EvtxError.InvalidToken { token, .. } => {
+            hit_tok = (token == 0x7Fu8)
+            ""
+        }
+        _ => { assert false; "" }
+    }
+    assert hit_tok
+
+    // 3. Odd-length UTF-16LE string substitution -> InvalidUtf16.
+    let bad_u16: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_u16.push_byte(TOK_TEMPLATE_INSTANCE)
+    bad_u16.push_byte(1u8)
+    bad_u16.push_u32_le(0u32)
+    bad_u16.push_u32_le(0xFFFFu32)
+    bad_u16.push_u32_le(1u32) // 1 substitution
+    bad_u16.push_u16_le(3u16) // odd length 3 bytes for UTF-16LE!
+    bad_u16.push_byte(VAL_STRING)
+    bad_u16.push_byte(0u8)
+    bad_u16.push_bytes([65u8, 0u8, 0u8])
+    let w_u16: EvtxWriter = EvtxWriter.new()
+    w_u16.write_raw_binxml_record(1u64, 0u64, bad_u16.view_of())?
+    let u16_raw: Vec<u8> = w_u16.finish()?
+    let fv_u: EvtxFileView = EvtxFileView.parse_strict(u16_raw.view_of())?
+    let c_u: EvtxChunkView = fv_u.chunk_at_strict(0u64)?
+    let rit_u: RecordIter = c_u.records_strict()
+    let .Some(rec_u) = rit_u.next()? else { assert false; return }
+    let hit_u16: bool = false
+    let _ = render_record_xml(rec_u) catch {
+        EvtxError.InvalidUtf16 { .. } => { hit_u16 = true; "" }
+        _ => { assert false; "" }
+    }
+    assert hit_u16
+}

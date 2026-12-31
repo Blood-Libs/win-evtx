@@ -1,0 +1,943 @@
+/// Canonical Windows Event Log (`.evtx`) writer (`EvtxWriter`, `TemplateBuilder`,
+/// `SubstValue`) constructing spec-compliant 4 KiB File Headers, 64 KiB Chunks with
+/// IEEE CRC-32 header & record checksums, chunk string/template hash tables, and
+/// `TemplateInstance` + substitution event records 100% readable by `evtx 0.18.0`.
+namespace win_evtx
+
+// ---------------------------------------------------------------------------
+// UTF-16LE Encoding Helper
+// ---------------------------------------------------------------------------
+
+/// Encode a UTF-8 `str` as little-endian UTF-16 code units appended to `out`, returning
+/// the number of UTF-16 code units written.
+pub fn push_str_utf16le(s: str, mut out: std.bytes.Bytes) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    let units: u64 = 0u64
+    while i < n {
+        let (cp, step): (u32, u64) = decode_utf8_str_at(s, i)
+        if cp <= 0xFFFFu32 {
+            out.push_u16_le(cp.to_u16())
+            units += 1u64
+        } else {
+            let adj: u32 = cp - 0x10000u32
+            let hi: u16 = (0xD800u32 | (adj >> 10u32)).to_u16()
+            let lo: u16 = (0xDC00u32 | (adj & 0x3FFu32)).to_u16()
+            out.push_u16_le(hi)
+            out.push_u16_le(lo)
+            units += 2u64
+        }
+        i += step
+    }
+    units
+}
+
+// ---------------------------------------------------------------------------
+// Typed Substitution Values for `EvtxWriter`
+// ---------------------------------------------------------------------------
+
+/// A typed value passed into a `TemplateInstance` substitution slot.
+pub enum SubstValue {
+    Null
+    String { pub value: str }
+    AnsiString { pub value: Vec<u8> }
+    Int8 { pub value: i8 }
+    UInt8 { pub value: u8 }
+    Int16 { pub value: i16 }
+    UInt16 { pub value: u16 }
+    Int32 { pub value: i32 }
+    UInt32 { pub value: u32 }
+    Int64 { pub value: i64 }
+    UInt64 { pub value: u64 }
+    Real32 { pub value: f32 }
+    Real64 { pub value: f64 }
+    Bool { pub value: bool }
+    BoolRaw { pub raw: i32 }
+    Binary { pub value: Vec<u8> }
+    Guid { pub value: Guid }
+    SizeT32 { pub value: u32 }
+    SizeT64 { pub value: u64 }
+    FileTime { pub value: u64 }
+    SysTime { pub value: SysTime }
+    Sid { pub revision: u8, pub authority: u64, pub sub_authorities: Vec<u32> }
+    HexInt32 { pub value: u32 }
+    HexInt64 { pub value: u64 }
+    BinXml { pub value: Vec<u8> }
+    StringArray { pub values: Vec<str> }
+    UInt32Array { pub values: Vec<u32> }
+    HexInt32Array { pub values: Vec<u32> }
+    GuidArray { pub values: Vec<Guid> }
+    FileTimeArray { pub values: Vec<u64> }
+}
+
+/// Return the MS-EVEN6 `BinXml` wire value-type byte for `v`.
+pub fn SubstValue.wire_type(v: SubstValue) -> u8 {
+    match v {
+        .Null => VAL_NULL,
+        .String { .. } => VAL_STRING,
+        .AnsiString { .. } => VAL_ANSI_STRING,
+        .Int8 { .. } => VAL_INT8,
+        .UInt8 { .. } => VAL_UINT8,
+        .Int16 { .. } => VAL_INT16,
+        .UInt16 { .. } => VAL_UINT16,
+        .Int32 { .. } => VAL_INT32,
+        .UInt32 { .. } => VAL_UINT32,
+        .Int64 { .. } => VAL_INT64,
+        .UInt64 { .. } => VAL_UINT64,
+        .Real32 { .. } => VAL_REAL32,
+        .Real64 { .. } => VAL_REAL64,
+        .Bool { .. } | .BoolRaw { .. } => VAL_BOOL,
+        .Binary { .. } => VAL_BINARY,
+        .Guid { .. } => VAL_GUID,
+        .SizeT32 { .. } | .SizeT64 { .. } => VAL_SIZE_T,
+        .FileTime { .. } => VAL_FILETIME,
+        .SysTime { .. } => VAL_SYSTIME,
+        .Sid { .. } => VAL_SID,
+        .HexInt32 { .. } => VAL_HEX_INT32,
+        .HexInt64 { .. } => VAL_HEX_INT64,
+        .BinXml { .. } => VAL_BIN_XML,
+        .StringArray { .. } => VAL_STRING | VAL_ARRAY_FLAG,
+        .UInt32Array { .. } => VAL_UINT32 | VAL_ARRAY_FLAG,
+        .HexInt32Array { .. } => VAL_HEX_INT32 | VAL_ARRAY_FLAG,
+        .GuidArray { .. } => VAL_GUID | VAL_ARRAY_FLAG,
+        .FileTimeArray { .. } => VAL_FILETIME | VAL_ARRAY_FLAG,
+    }
+}
+
+/// Encode `v`'s raw substitution payload into `out` and return its byte length (`<= u16::MAX`).
+pub fn encode_subst_value_into(v: SubstValue, mut out: std.bytes.Bytes) -> u16 fails { EvtxError } {
+    let start: u64 = out.len()
+    match v {
+        .Null => {}
+        .String { value } => {
+            let _ = push_str_utf16le(value, mut out)
+        }
+        .AnsiString { value } => {
+            out.push_bytes(value.view_of())
+        }
+        .Int8 { value } => { out.push_byte(value.to_u8()) }
+        .UInt8 { value } => { out.push_byte(value) }
+        .Int16 { value } => { out.push_u16_le(value.to_u16()) }
+        .UInt16 { value } => { out.push_u16_le(value) }
+        .Int32 { value } => { out.push_u32_le(value.to_u32()) }
+        .UInt32 { value } => { out.push_u32_le(value) }
+        .Int64 { value } => { out.push_u64_le(value.to_u64()) }
+        .UInt64 { value } => { out.push_u64_le(value) }
+        .Real32 { value } => { out.push_u32_le(value.to_bits()) }
+        .Real64 { value } => { out.push_u64_le(value.to_bits()) }
+        .Bool { value } => { out.push_u32_le(if value { 1u32 } else { 0u32 }) }
+        .BoolRaw { raw } => { out.push_u32_le(raw.to_u32()) }
+        .Binary { value } => { out.push_bytes(value.view_of()) }
+        .Guid { value } => {
+            let gb: [u8; 16] = value.to_bytes()
+            out.push_bytes(gb)
+        }
+        .SizeT32 { value } => { out.push_u32_le(value) }
+        .SizeT64 { value } => { out.push_u64_le(value) }
+        .FileTime { value } => { out.push_u64_le(value) }
+        .SysTime { value } => {
+            let sb: [u8; 16] = value.to_bytes()
+            out.push_bytes(sb)
+        }
+        .Sid { revision, authority, sub_authorities } => {
+            encode_sid_into(revision, authority, sub_authorities.view_of(), mut out)?
+        }
+        .HexInt32 { value } => { out.push_u32_le(value) }
+        .HexInt64 { value } => { out.push_u64_le(value) }
+        .BinXml { value } => { out.push_bytes(value.view_of()) }
+        .StringArray { values } => {
+            let i: u64 = 0u64
+            while i < values.len() {
+                let _ = push_str_utf16le(values[i], mut out)
+                out.push_u16_le(0u16)
+                i += 1u64
+            }
+        }
+        .UInt32Array { values } => {
+            let i: u64 = 0u64
+            while i < values.len() {
+                out.push_u32_le(values[i])
+                i += 1u64
+            }
+        }
+        .HexInt32Array { values } => {
+            let i: u64 = 0u64
+            while i < values.len() {
+                out.push_u32_le(values[i])
+                i += 1u64
+            }
+        }
+        .GuidArray { values } => {
+            let i: u64 = 0u64
+            while i < values.len() {
+                let gb: [u8; 16] = values[i].to_bytes()
+                out.push_bytes(gb)
+                i += 1u64
+            }
+        }
+        .FileTimeArray { values } => {
+            let i: u64 = 0u64
+            while i < values.len() {
+                out.push_u64_le(values[i])
+                i += 1u64
+            }
+        }
+    }
+    let written: u64 = out.len() - start
+    if written > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    written.to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Declarative BinXml Template Builder
+// ---------------------------------------------------------------------------
+
+/// One declarative operation inside a reusable `TemplateDef`.
+pub enum TemplateOp {
+    OpenElement { pub name: str, pub has_attrs: bool, pub dependency_id: u16 }
+    Attribute { pub name: str, pub more: bool }
+    CloseStart
+    CloseEmpty
+    EndElement
+    ValueString { pub text: str, pub more: bool }
+    ValueUInt32 { pub value: u32, pub more: bool }
+    ValueHexInt64 { pub value: u64, pub more: bool }
+    NormalSubst { pub slot_id: u16, pub value_type: u8 }
+    OptionalSubst { pub slot_id: u16, pub value_type: u8 }
+    CData { pub text: str, pub more: bool }
+    CharRef { pub code_unit: u16, pub more: bool }
+    EntityRef { pub name: str, pub more: bool }
+    PITarget { pub name: str }
+    PIData { pub text: str }
+}
+
+/// Reusable BinXml template definition (emitted inline once per chunk, then referenced by offset).
+pub struct TemplateDef {
+    pub guid: Guid
+    pub ops: Vec<TemplateOp>
+}
+
+/// Create a new `TemplateDef` identified by `guid`.
+pub fn TemplateDef.new(guid: Guid) -> TemplateDef {
+    TemplateDef { guid: guid, ops: Vec.with_capacity<TemplateOp>(32u64) }
+}
+
+/// Open an element with no `DependencyId` (`0xFFFF`).
+pub fn TemplateDef.open(mut t: TemplateDef, name: str, has_attrs: bool) {
+    t.ops.push(.OpenElement { name: name.clone(), has_attrs: has_attrs, dependency_id: NO_DEPENDENCY })
+}
+
+/// Open an element guarded by substitution `dependency_id` (omitted when that slot is `Null`).
+pub fn TemplateDef.open_dep(mut t: TemplateDef, name: str, has_attrs: bool, dependency_id: u16) {
+    t.ops.push(.OpenElement { name: name.clone(), has_attrs: has_attrs, dependency_id: dependency_id })
+}
+
+/// Emit an attribute header token (`0x46` when `more == true`, else `0x06`).
+pub fn TemplateDef.attr(mut t: TemplateDef, name: str, more: bool) {
+    t.ops.push(.Attribute { name: name.clone(), more: more })
+}
+
+/// Emit `CloseStartElement` (`0x02`).
+pub fn TemplateDef.close_start(mut t: TemplateDef) {
+    t.ops.push(.CloseStart)
+}
+
+/// Emit `CloseEmptyElement` (`0x03`).
+pub fn TemplateDef.close_empty(mut t: TemplateDef) {
+    t.ops.push(.CloseEmpty)
+}
+
+/// Emit `EndElement` (`0x04`).
+pub fn TemplateDef.end_element(mut t: TemplateDef) {
+    t.ops.push(.EndElement)
+}
+
+/// Emit a literal UTF-16LE `Value` (`StringType`) token.
+pub fn TemplateDef.value_str(mut t: TemplateDef, text: str, more: bool) {
+    t.ops.push(.ValueString { text: text.clone(), more: more })
+}
+
+/// Emit a literal `Value` (`UInt32Type`) token.
+pub fn TemplateDef.value_u32(mut t: TemplateDef, value: u32, more: bool) {
+    t.ops.push(.ValueUInt32 { value: value, more: more })
+}
+
+/// Emit a literal `Value` (`HexInt64Type`) token.
+pub fn TemplateDef.value_hex64(mut t: TemplateDef, value: u64, more: bool) {
+    t.ops.push(.ValueHexInt64 { value: value, more: more })
+}
+
+/// Emit a `NormalSubstitution` (`0x0D`) referencing `slot_id`.
+pub fn TemplateDef.subst(mut t: TemplateDef, slot_id: u16, value_type: u8) {
+    t.ops.push(.NormalSubst { slot_id: slot_id, value_type: value_type })
+}
+
+/// Emit an `OptionalSubstitution` (`0x0E`) referencing `slot_id`.
+pub fn TemplateDef.opt_subst(mut t: TemplateDef, slot_id: u16, value_type: u8) {
+    t.ops.push(.OptionalSubst { slot_id: slot_id, value_type: value_type })
+}
+
+/// Emit a `CDataSection` (`0x07`/`0x47`) token.
+pub fn TemplateDef.cdata(mut t: TemplateDef, text: str, more: bool) {
+    t.ops.push(.CData { text: text.clone(), more: more })
+}
+
+/// Emit a `CharRef` (`0x08`/`0x48`) token.
+pub fn TemplateDef.char_ref(mut t: TemplateDef, code_unit: u16, more: bool) {
+    t.ops.push(.CharRef { code_unit: code_unit, more: more })
+}
+
+/// Emit an `EntityRef` (`0x09`/`0x49`) token.
+pub fn TemplateDef.entity_ref(mut t: TemplateDef, name: str, more: bool) {
+    t.ops.push(.EntityRef { name: name.clone(), more: more })
+}
+
+/// Emit a `PITarget` (`0x0A`) token.
+pub fn TemplateDef.pi_target(mut t: TemplateDef, name: str) {
+    t.ops.push(.PITarget { name: name.clone() })
+}
+
+/// Emit a `PIData` (`0x0B`) token.
+pub fn TemplateDef.pi_data(mut t: TemplateDef, text: str) {
+    t.ops.push(.PIData { text: text.clone() })
+}
+
+/// Convenience helper: emit `<name>%{slot_id}</name>` inside a template.
+pub fn TemplateDef.elem_subst(mut t: TemplateDef, name: str, slot_id: u16, value_type: u8) {
+    t.open(name, false)
+    t.close_start()
+    t.subst(slot_id, value_type)
+    t.end_element()
+}
+
+/// Convenience helper: emit `<Data Name="attr_val">%{slot_id}</Data>` inside a template.
+pub fn TemplateDef.data_named_subst(mut t: TemplateDef, data_name: str, slot_id: u16, value_type: u8) {
+    t.open("Data", true)
+    t.attr("Name", false)
+    t.value_str(data_name, false)
+    t.close_start()
+    t.subst(slot_id, value_type)
+    t.end_element()
+}
+
+// ---------------------------------------------------------------------------
+// Chunk-Scoped String & Template Tables for `EvtxWriter`
+// ---------------------------------------------------------------------------
+
+priv struct StringTableEntry {
+    name: str
+    offset: u32
+}
+
+@derive(Copy, Eq)
+priv struct TemplateTableEntry {
+    guid: Guid
+    offset: u32
+}
+
+priv struct ChunkBuilder {
+    buf: std.bytes.Bytes
+    first_record_number: u64
+    last_record_number: u64
+    first_record_id: u64
+    last_record_id: u64
+    last_record_offset: u32
+    record_count: u64
+    flags: u32
+    string_buckets: [u32; 64]
+    template_buckets: [u32; 32]
+    strings: Vec<StringTableEntry>
+    templates: Vec<TemplateTableEntry>
+}
+
+priv fn ChunkBuilder.new(flags: u32) -> ChunkBuilder {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(EVTX_CHUNK_SIZE)
+    buf.resize(EVTX_CHUNK_HEADER_SIZE, 0u8)
+    ChunkBuilder {
+        buf: buf,
+        first_record_number: 0u64,
+        last_record_number: 0u64,
+        first_record_id: 0u64,
+        last_record_id: 0u64,
+        last_record_offset: 0u32,
+        record_count: 0u64,
+        flags: flags,
+        string_buckets: [0u32; 64],
+        template_buckets: [0u32; 32],
+        strings: Vec.with_capacity<StringTableEntry>(64u64),
+        templates: Vec.with_capacity<TemplateTableEntry>(8u64),
+    }
+}
+
+priv fn ChunkBuilder.find_string(cb: ChunkBuilder, name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < cb.strings.len() {
+        if cb.strings[i].name == name {
+            return .Some(cb.strings[i].offset)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ChunkBuilder.find_template(cb: ChunkBuilder, guid: Guid) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < cb.templates.len() {
+        if cb.templates[i].guid == guid {
+            return .Some(cb.templates[i].offset)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Write a name reference into `tmp` (whose chunk base offset is `chunk_base_off`), emitting
+/// an inline chunk string-table entry if `name` has not been interned yet in this chunk.
+priv fn emit_name_ref_in_chunk(
+    mut cb: ChunkBuilder,
+    name: str,
+    chunk_base_off: u64,
+    mut tmp: std.bytes.Bytes,
+) fails { EvtxError } {
+    if !is_valid_xml_name_str(name) {
+        fail .InvalidXmlName { offset: chunk_base_off + tmp.len() }
+    }
+    if cb.find_string(name) is .Some(existing_off) {
+        tmp.push_u32_le(existing_off)
+        return
+    }
+    let entry_off_u64: u64 = chunk_base_off + tmp.len() + 4u64
+    if entry_off_u64 >= EVTX_CHUNK_SIZE {
+        fail .ChunkFull
+    }
+    let entry_off: u32 = entry_off_u64.to_u32()
+    let hash: u16 = name_hash_str(name)
+    let bucket: u64 = (hash & 63u16).to_u64()
+    let prev_head: u32 = cb.string_buckets[bucket]
+    cb.string_buckets[bucket] = entry_off
+    cb.strings.push(StringTableEntry { name: name.clone(), offset: entry_off })
+
+    // 4-byte offset pointing to immediately following inline string entry.
+    tmp.push_u32_le(entry_off)
+    // Inline string entry: next_string(4) + hash(2) + char_count(2) + utf16le + nul(2).
+    tmp.push_u32_le(prev_head)
+    tmp.push_u16_le(hash)
+    let len_patch_at: u64 = tmp.len()
+    tmp.push_u16_le(0u16)
+    let units: u64 = push_str_utf16le(name, mut tmp)
+    if units > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    tmp.push_u16_le(0u16)
+    patch_u16_le(mut tmp, len_patch_at, units.to_u16())
+}
+
+priv fn patch_u16_le(mut b: std.bytes.Bytes, at: u64, v: u16) {
+    let raw: [u8] = b.view_of()
+    // Build via resize-free slice write using a Vec round-trip only when needed?
+    // Even better: use `Bytes.with_vec` or `write_u16_le`!
+    let _ = raw
+    b.with_vec(|mut vec: Vec<u8>| {
+        vec[at] = (v & 0xFFu16).to_u8()
+        vec[at + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+    })
+}
+
+priv fn patch_u32_le(mut b: std.bytes.Bytes, at: u64, v: u32) {
+    b.with_vec(|mut vec: Vec<u8>| {
+        vec[at] = (v & 0xFFu32).to_u8()
+        vec[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+        vec[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+        vec[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+    })
+}
+
+priv fn patch_u64_le(mut b: std.bytes.Bytes, at: u64, v: u64) {
+    patch_u32_le(mut b, at, (v & 0xFFFF_FFFFu64).to_u32())
+    patch_u32_le(mut b, at + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+/// Serialize `TemplateDef` body tokens into `tmp`, filling element `data_size` and
+/// `attr_list_size` patches accurately.
+priv fn emit_template_body(
+    mut cb: ChunkBuilder,
+    tpl: TemplateDef,
+    chunk_base_off: u64,
+    mut tmp: std.bytes.Bytes,
+) fails { EvtxError } {
+    // FragmentHeader (0x0F, major=1, minor=1, flags=0).
+    tmp.push_byte(TOK_FRAGMENT_HEADER)
+    tmp.push_byte(1u8)
+    tmp.push_byte(1u8)
+    tmp.push_byte(0u8)
+
+    let elem_size_patches: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    let attr_size_patch: Option<u64> = .None
+
+    let i: u64 = 0u64
+    while i < tpl.ops.len() {
+        match tpl.ops[i] {
+            .OpenElement { name, has_attrs, dependency_id } => {
+                tmp.push_byte(if has_attrs { TOK_OPEN_START_ELEMENT_ATTRS } else { TOK_OPEN_START_ELEMENT })
+                tmp.push_u16_le(dependency_id)
+                let ds_patch: u64 = tmp.len()
+                tmp.push_u32_le(0u32)
+                elem_size_patches.push(ds_patch)
+                emit_name_ref_in_chunk(mut cb, name, chunk_base_off, mut tmp)?
+                if has_attrs {
+                    let as_patch: u64 = tmp.len()
+                    tmp.push_u32_le(0u32)
+                    attr_size_patch = .Some(as_patch)
+                } else {
+                    attr_size_patch = .None
+                }
+            }
+            .Attribute { name, more } => {
+                tmp.push_byte(if more { TOK_ATTRIBUTE_MORE } else { TOK_ATTRIBUTE })
+                emit_name_ref_in_chunk(mut cb, name, chunk_base_off, mut tmp)?
+            }
+            .CloseStart => {
+                if attr_size_patch is .Some(ap) {
+                    let attr_bytes: u64 = tmp.len() - (ap + 4u64)
+                    patch_u32_le(mut tmp, ap, attr_bytes.to_u32())
+                    attr_size_patch = .None
+                }
+                tmp.push_byte(TOK_CLOSE_START_ELEMENT)
+            }
+            .CloseEmpty => {
+                if attr_size_patch is .Some(ap) {
+                    let attr_bytes: u64 = tmp.len() - (ap + 4u64)
+                    patch_u32_le(mut tmp, ap, attr_bytes.to_u32())
+                    attr_size_patch = .None
+                }
+                tmp.push_byte(TOK_CLOSE_EMPTY_ELEMENT)
+                if elem_size_patches.len() > 0u64 {
+                    let dp: u64 = elem_size_patches[elem_size_patches.len() - 1u64]
+                    elem_size_patches.truncate(elem_size_patches.len() - 1u64)
+                    let elem_bytes: u64 = tmp.len() - (dp + 4u64)
+                    patch_u32_le(mut tmp, dp, elem_bytes.to_u32())
+                }
+            }
+            .EndElement => {
+                tmp.push_byte(TOK_END_ELEMENT)
+                if elem_size_patches.len() > 0u64 {
+                    let dp: u64 = elem_size_patches[elem_size_patches.len() - 1u64]
+                    elem_size_patches.truncate(elem_size_patches.len() - 1u64)
+                    let elem_bytes: u64 = tmp.len() - (dp + 4u64)
+                    patch_u32_le(mut tmp, dp, elem_bytes.to_u32())
+                }
+            }
+            .ValueString { text, more } => {
+                tmp.push_byte(if more { TOK_VALUE_MORE } else { TOK_VALUE })
+                tmp.push_byte(VAL_STRING)
+                let lp: u64 = tmp.len()
+                tmp.push_u16_le(0u16)
+                let units: u64 = push_str_utf16le(text, mut tmp)
+                if units > 65535u64 { fail .InvalidWriterInput }
+                patch_u16_le(mut tmp, lp, units.to_u16())
+            }
+            .ValueUInt32 { value, more } => {
+                tmp.push_byte(if more { TOK_VALUE_MORE } else { TOK_VALUE })
+                tmp.push_byte(VAL_UINT32)
+                tmp.push_u32_le(value)
+            }
+            .ValueHexInt64 { value, more } => {
+                tmp.push_byte(if more { TOK_VALUE_MORE } else { TOK_VALUE })
+                tmp.push_byte(VAL_HEX_INT64)
+                tmp.push_u64_le(value)
+            }
+            .NormalSubst { slot_id, value_type } => {
+                if !is_valid_value_type(value_type) {
+                    fail .InvalidValueType { value_type: value_type, offset: chunk_base_off + tmp.len() }
+                }
+                tmp.push_byte(TOK_NORMAL_SUBSTITUTION)
+                tmp.push_u16_le(slot_id)
+                tmp.push_byte(value_type)
+            }
+            .OptionalSubst { slot_id, value_type } => {
+                if !is_valid_value_type(value_type) {
+                    fail .InvalidValueType { value_type: value_type, offset: chunk_base_off + tmp.len() }
+                }
+                tmp.push_byte(TOK_OPTIONAL_SUBSTITUTION)
+                tmp.push_u16_le(slot_id)
+                tmp.push_byte(value_type)
+            }
+            .CData { text, more } => {
+                tmp.push_byte(if more { TOK_CDATA_SECTION_MORE } else { TOK_CDATA_SECTION })
+                let lp: u64 = tmp.len()
+                tmp.push_u16_le(0u16)
+                let units: u64 = push_str_utf16le(text, mut tmp)
+                if units > 65535u64 { fail .InvalidWriterInput }
+                patch_u16_le(mut tmp, lp, units.to_u16())
+            }
+            .CharRef { code_unit, more } => {
+                tmp.push_byte(if more { TOK_CHAR_REF_MORE } else { TOK_CHAR_REF })
+                tmp.push_u16_le(code_unit)
+            }
+            .EntityRef { name, more } => {
+                tmp.push_byte(if more { TOK_ENTITY_REF_MORE } else { TOK_ENTITY_REF })
+                emit_name_ref_in_chunk(mut cb, name, chunk_base_off, mut tmp)?
+            }
+            .PITarget { name } => {
+                tmp.push_byte(TOK_PI_TARGET)
+                emit_name_ref_in_chunk(mut cb, name, chunk_base_off, mut tmp)?
+            }
+            .PIData { text } => {
+                tmp.push_byte(TOK_PI_DATA)
+                let lp: u64 = tmp.len()
+                tmp.push_u16_le(0u16)
+                let units: u64 = push_str_utf16le(text, mut tmp)
+                if units > 65535u64 { fail .InvalidWriterInput }
+                patch_u16_le(mut tmp, lp, units.to_u16())
+            }
+        }
+        i += 1u64
+    }
+    if elem_size_patches.len() != 0u64 {
+        fail .InvalidWriterInput
+    }
+    tmp.push_byte(TOK_EOF)
+}
+
+/// Finalize the chunk into an exact 65,536-byte buffer with valid header & records IEEE CRC-32.
+priv fn ChunkBuilder.finalize(mut cb: ChunkBuilder) -> Vec<u8> {
+    let free_off: u64 = cb.buf.len()
+    let records_crc: u32 = if free_off > EVTX_CHUNK_HEADER_SIZE {
+        crc32_ieee(cb.buf.view_of()[EVTX_CHUNK_HEADER_SIZE..free_off])
+    } else {
+        crc32_ieee([])
+    }
+    cb.buf.resize(EVTX_CHUNK_SIZE, 0u8)
+
+    // Write chunk header fields.
+    patch_u64_le(mut cb.buf, 0u64, 0x006B_6E68_4366_6C45u64) // "ElfChnk\0"
+    patch_u64_le(mut cb.buf, 8u64, cb.first_record_number)
+    patch_u64_le(mut cb.buf, 16u64, cb.last_record_number)
+    patch_u64_le(mut cb.buf, 24u64, cb.first_record_id)
+    patch_u64_le(mut cb.buf, 32u64, cb.last_record_id)
+    patch_u32_le(mut cb.buf, 40u64, EVTX_CHUNK_FIXED_HEADER_SIZE)
+    patch_u32_le(mut cb.buf, 44u64, cb.last_record_offset)
+    patch_u32_le(mut cb.buf, 48u64, free_off.to_u32())
+    patch_u32_le(mut cb.buf, 52u64, records_crc)
+    patch_u32_le(mut cb.buf, 120u64, cb.flags)
+
+    // Write string & template bucket tables.
+    let si: u64 = 0u64
+    while si < 64u64 {
+        patch_u32_le(mut cb.buf, 128u64 + si * 4u64, cb.string_buckets[si])
+        si += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < 32u64 {
+        patch_u32_le(mut cb.buf, 384u64 + ti * 4u64, cb.template_buckets[ti])
+        ti += 1u64
+    }
+
+    // Compute and write header IEEE CRC-32 over bytes 0..120 + 128..512.
+    let hdr_crc: u32 = if (cb.flags & CHUNK_FLAG_NO_CRC32) != 0u32 {
+        0u32
+    } else {
+        let c: Crc32Ieee = Crc32Ieee.new()
+        let view: [u8] = cb.buf.view_of()
+        c.update(view[0u64..120u64])
+        c.update(view[128u64..512u64])
+        c.finalize()
+    }
+    patch_u32_le(mut cb.buf, 124u64, hdr_crc)
+    let finished: Vec<u8> = cb.buf.into_vec()
+    cb.buf = std.bytes.Bytes.new()
+    finished
+}
+
+// ---------------------------------------------------------------------------
+// Public Multi-Chunk `EvtxWriter`
+// ---------------------------------------------------------------------------
+
+/// Spec-compliant `.evtx` multi-chunk file writer emitting valid 4 KiB File Headers,
+/// 64 KiB Chunks with IEEE CRC-32 checksums, shared per-chunk string/template tables,
+/// and `TemplateInstance` or raw `BinXml` event records readable by `evtx 0.18.0`.
+pub struct EvtxWriter {
+    priv finalized_chunks: Vec<Vec<u8>>
+    priv current: ChunkBuilder
+    priv file_flags: u32
+    priv chunk_flags: u32
+    priv next_record_number: u64
+    priv next_record_id: u64
+}
+
+/// Create a new `EvtxWriter` with clean flags (`0`) and initial record ID `1`.
+pub fn EvtxWriter.new() -> EvtxWriter {
+    EvtxWriter {
+        finalized_chunks: Vec.with_capacity<Vec<u8>>(4u64),
+        current: ChunkBuilder.new(CHUNK_FLAG_EMPTY),
+        file_flags: HEADER_FLAG_EMPTY,
+        chunk_flags: CHUNK_FLAG_EMPTY,
+        next_record_number: 1u64,
+        next_record_id: 1u64,
+    }
+}
+
+/// Configure file header flags (e.g. `HEADER_FLAG_DIRTY`, `HEADER_FLAG_FULL`).
+pub fn EvtxWriter.set_file_flags(mut w: EvtxWriter, flags: u32) {
+    w.file_flags = flags
+}
+
+/// Configure chunk header flags for the current and subsequent chunks.
+pub fn EvtxWriter.set_chunk_flags(mut w: EvtxWriter, flags: u32) {
+    w.chunk_flags = flags
+    w.current.flags = flags
+}
+
+/// Explicitly close the current chunk (if non-empty) and start a new 64 KiB chunk.
+pub fn EvtxWriter.finish_chunk(mut w: EvtxWriter) {
+    if w.current.record_count > 0u64 {
+        let finished: Vec<u8> = w.current.finalize()
+        w.finalized_chunks.push(finished)
+        w.current = ChunkBuilder.new(w.chunk_flags)
+    }
+}
+
+/// Number of chunks currently written (including the active chunk if non-empty).
+pub fn EvtxWriter.chunk_count(w: EvtxWriter) -> u64 {
+    w.finalized_chunks.len() + (if w.current.record_count > 0u64 { 1u64 } else { 0u64 })
+}
+
+/// Write a `TemplateInstance`-based Event Record using `tpl` and `values`.
+/// Automatically interns `tpl` (and all its XML names) inline on first use within the current
+/// chunk, reuses `tpl` by chunk offset on subsequent records, and rolls over to a new 64 KiB
+/// chunk when the current chunk lacks space.
+pub fn EvtxWriter.write_template_record(
+    mut w: EvtxWriter,
+    record_id: u64,
+    filetime: u64,
+    tpl: TemplateDef,
+    values: [SubstValue],
+) fails { EvtxError } {
+    // Attempt into current chunk; if full and current chunk already has records, roll over once.
+    let wrote: bool = try_write_template_record_into_chunk(
+        mut w.current, w.next_record_number, record_id, filetime, tpl, values,
+    )?
+    if !wrote {
+        if w.current.record_count == 0u64 {
+            fail .ChunkFull
+        }
+        w.finish_chunk()
+        let wrote2: bool = try_write_template_record_into_chunk(
+            mut w.current, w.next_record_number, record_id, filetime, tpl, values,
+        )?
+        if !wrote2 {
+            fail .ChunkFull
+        }
+    }
+    w.next_record_number += 1u64
+    if record_id >= w.next_record_id {
+        w.next_record_id = record_id + 1u64
+    }
+}
+
+/// Try to append a template record to `cb`, rolling back chunk string/template tables if it
+/// would overflow `EVTX_CHUNK_SIZE`. Returns `true` if written, `false` if chunk is full.
+priv fn try_write_template_record_into_chunk(
+    mut cb: ChunkBuilder,
+    record_number: u64,
+    record_id: u64,
+    filetime: u64,
+    tpl: TemplateDef,
+    values: [SubstValue],
+) -> bool fails { EvtxError } {
+    // Snapshot string/template state in case the record overflows this chunk.
+    let saved_str_len: u64 = cb.strings.len()
+    let saved_tpl_len: u64 = cb.templates.len()
+    let saved_str_buckets: [u32; 64] = cb.string_buckets
+    let saved_tpl_buckets: [u32; 32] = cb.template_buckets
+
+    let rec_start: u64 = cb.buf.len()
+    let binxml_base: u64 = rec_start + EVTX_RECORD_HEADER_SIZE
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+
+    // FragmentHeader + TemplateInstance header.
+    tmp.push_byte(TOK_FRAGMENT_HEADER)
+    tmp.push_byte(1u8)
+    tmp.push_byte(1u8)
+    tmp.push_byte(0u8)
+    tmp.push_byte(TOK_TEMPLATE_INSTANCE)
+    tmp.push_byte(1u8) // unknown
+    tmp.push_u32_le(tpl.guid.data1) // template_id
+
+    if cb.find_template(tpl.guid) is .Some(existing_def_off) {
+        tmp.push_u32_le(existing_def_off)
+    } else {
+        let def_off_u64: u64 = binxml_base + tmp.len() + 4u64
+        if def_off_u64 >= EVTX_CHUNK_SIZE {
+            cb.strings.truncate(saved_str_len)
+            cb.templates.truncate(saved_tpl_len)
+            cb.string_buckets = saved_str_buckets
+            cb.template_buckets = saved_tpl_buckets
+            return false
+        }
+        let def_off: u32 = def_off_u64.to_u32()
+        let tbucket: u64 = (tpl.guid.data1 & 31u32).to_u64()
+        let prev_tpl: u32 = cb.template_buckets[tbucket]
+        cb.template_buckets[tbucket] = def_off
+        cb.templates.push(TemplateTableEntry { guid: tpl.guid, offset: def_off })
+
+        tmp.push_u32_le(def_off)
+        // Inline TemplateDefinitionHeader (24 bytes): next_off(4) + guid(16) + data_size(4).
+        tmp.push_u32_le(prev_tpl)
+        let gbytes: [u8; 16] = tpl.guid.to_bytes()
+        tmp.push_bytes(gbytes)
+        let body_size_patch: u64 = tmp.len()
+        tmp.push_u32_le(0u32)
+        let body_start: u64 = tmp.len()
+        emit_template_body(mut cb, tpl, binxml_base, mut tmp) catch {
+            EvtxError.ChunkFull => {
+                cb.strings.truncate(saved_str_len)
+                cb.templates.truncate(saved_tpl_len)
+                cb.string_buckets = saved_str_buckets
+                cb.template_buckets = saved_tpl_buckets
+                return false
+            }
+            e => {
+                cb.strings.truncate(saved_str_len)
+                cb.templates.truncate(saved_tpl_len)
+                cb.string_buckets = saved_str_buckets
+                cb.template_buckets = saved_tpl_buckets
+                fail e
+            }
+        }
+        let body_len: u64 = tmp.len() - body_start
+        patch_u32_le(mut tmp, body_size_patch, body_len.to_u32())
+    }
+
+    // Encode substitution descriptor table + payloads.
+    let nvals: u64 = values.len()
+    tmp.push_u32_le(nvals.to_u32())
+    let desc_start: u64 = tmp.len()
+    let di: u64 = 0u64
+    while di < nvals {
+        tmp.push_u16_le(0u16) // patched below
+        tmp.push_byte(values[di].wire_type())
+        tmp.push_byte(0u8)
+        di += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < nvals {
+        let sz: u16 = encode_subst_value_into(values[vi], mut tmp)?
+        patch_u16_le(mut tmp, desc_start + vi * 4u64, sz)
+        vi += 1u64
+    }
+    tmp.push_byte(TOK_EOF)
+
+    // Pad BinXml payload to 4-byte boundary so records stay 4-byte aligned like Windows.
+    while ((EVTX_RECORD_HEADER_SIZE + tmp.len() + 4u64) & 3u64) != 0u64 {
+        tmp.push_byte(0u8)
+    }
+
+    let total_rec_size: u64 = EVTX_RECORD_HEADER_SIZE + tmp.len() + 4u64
+    if rec_start + total_rec_size > EVTX_CHUNK_SIZE {
+        cb.strings.truncate(saved_str_len)
+        cb.templates.truncate(saved_tpl_len)
+        cb.string_buckets = saved_str_buckets
+        cb.template_buckets = saved_tpl_buckets
+        return false
+    }
+
+    // Commit record header + BinXml payload + trailing size copy to chunk buffer.
+    cb.buf.push_u32_le(EVTX_RECORD_MAGIC)
+    cb.buf.push_u32_le(total_rec_size.to_u32())
+    cb.buf.push_u64_le(record_id)
+    cb.buf.push_u64_le(filetime)
+    cb.buf.push_bytes(tmp.view_of())
+    cb.buf.push_u32_le(total_rec_size.to_u32())
+
+    if cb.record_count == 0u64 {
+        cb.first_record_number = record_number
+        cb.first_record_id = record_id
+    }
+    cb.last_record_number = record_number
+    cb.last_record_id = record_id
+    cb.last_record_offset = rec_start.to_u32()
+    cb.record_count += 1u64
+    true
+}
+
+/// Write a pre-encoded raw `BinXml` event record payload (no template wrapper) into the log.
+pub fn EvtxWriter.write_raw_binxml_record(
+    mut w: EvtxWriter,
+    record_id: u64,
+    filetime: u64,
+    binxml_payload: [u8],
+) fails { EvtxError } {
+    let padded_binxml: u64 = binxml_payload.len()
+    let rem: u64 = (EVTX_RECORD_HEADER_SIZE + padded_binxml + 4u64) & 3u64
+    let pad: u64 = if rem == 0u64 { 0u64 } else { 4u64 - rem }
+    let total_size: u64 = EVTX_RECORD_HEADER_SIZE + padded_binxml + pad + 4u64
+    if EVTX_CHUNK_HEADER_SIZE + total_size > EVTX_CHUNK_SIZE {
+        fail .ChunkFull
+    }
+    if w.current.buf.len() + total_size > EVTX_CHUNK_SIZE {
+        w.finish_chunk()
+    }
+    let rec_start: u64 = w.current.buf.len()
+    w.current.buf.push_u32_le(EVTX_RECORD_MAGIC)
+    w.current.buf.push_u32_le(total_size.to_u32())
+    w.current.buf.push_u64_le(record_id)
+    w.current.buf.push_u64_le(filetime)
+    w.current.buf.push_bytes(binxml_payload)
+    let p: u64 = 0u64
+    while p < pad {
+        w.current.buf.push_byte(0u8)
+        p += 1u64
+    }
+    w.current.buf.push_u32_le(total_size.to_u32())
+
+    if w.current.record_count == 0u64 {
+        w.current.first_record_number = w.next_record_number
+        w.current.first_record_id = record_id
+    }
+    w.current.last_record_number = w.next_record_number
+    w.current.last_record_id = record_id
+    w.current.last_record_offset = rec_start.to_u32()
+    w.current.record_count += 1u64
+    w.next_record_number += 1u64
+    if record_id >= w.next_record_id {
+        w.next_record_id = record_id + 1u64
+    }
+}
+
+/// Finalize the `.evtx` file (4,096-byte File Header + N × 65,536-byte Chunks with valid CRCs)
+/// and return the complete byte buffer.
+pub fn EvtxWriter.finish(mut w: EvtxWriter) -> Vec<u8> fails { EvtxError } {
+    w.finish_chunk()
+    let num_chunks: u64 = w.finalized_chunks.len()
+    if num_chunks > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    let total_bytes: u64 = EVTX_FILE_HEADER_SIZE + num_chunks * EVTX_CHUNK_SIZE
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    let hdr_buf: [u8; 4096] = [0u8; 4096]
+    let last_chunk_num: u64 = if num_chunks == 0u64 { 0u64 } else { num_chunks - 1u64 }
+    let hdr: EvtxFileHeader = EvtxFileHeader {
+        first_chunk_number: 0u64,
+        last_chunk_number: last_chunk_num,
+        next_record_identifier: w.next_record_id,
+        header_size: 128u32,
+        minor_version: EVTX_MINOR_VERSION,
+        major_version: EVTX_MAJOR_VERSION,
+        header_block_size: EVTX_FILE_HEADER_SIZE.to_u16(),
+        chunk_count: num_chunks.to_u16(),
+        flags: w.file_flags,
+        checksum: 0u32,
+        computed_checksum: 0u32,
+    }
+    write_file_header_block(hdr, mut hdr_buf)?
+    out.push_bytes(hdr_buf)
+    let i: u64 = 0u64
+    while i < num_chunks {
+        out.push_bytes(w.finalized_chunks[i].view_of())
+        i += 1u64
+    }
+    out.into_vec()
+}

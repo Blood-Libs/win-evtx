@@ -1,0 +1,2065 @@
+/// Complete Windows Binary XML (`BinXml`) token decoder, typed value formatter
+/// (`0x00..0x21` + array bit `0x80`), template & substitution resolver, and XML
+/// renderer producing output byte-compatible with `evtx 0.18.0`.
+namespace win_evtx
+
+// ---------------------------------------------------------------------------
+// BinXml Token Constants (MS-EVEN6 §2.2.3.1)
+// ---------------------------------------------------------------------------
+
+pub const TOK_EOF: u8 = 0x00u8
+pub const TOK_OPEN_START_ELEMENT: u8 = 0x01u8
+pub const TOK_OPEN_START_ELEMENT_ATTRS: u8 = 0x41u8
+pub const TOK_CLOSE_START_ELEMENT: u8 = 0x02u8
+pub const TOK_CLOSE_EMPTY_ELEMENT: u8 = 0x03u8
+pub const TOK_END_ELEMENT: u8 = 0x04u8
+pub const TOK_VALUE: u8 = 0x05u8
+pub const TOK_VALUE_MORE: u8 = 0x45u8
+pub const TOK_ATTRIBUTE: u8 = 0x06u8
+pub const TOK_ATTRIBUTE_MORE: u8 = 0x46u8
+pub const TOK_CDATA_SECTION: u8 = 0x07u8
+pub const TOK_CDATA_SECTION_MORE: u8 = 0x47u8
+pub const TOK_CHAR_REF: u8 = 0x08u8
+pub const TOK_CHAR_REF_MORE: u8 = 0x48u8
+pub const TOK_ENTITY_REF: u8 = 0x09u8
+pub const TOK_ENTITY_REF_MORE: u8 = 0x49u8
+pub const TOK_PI_TARGET: u8 = 0x0Au8
+pub const TOK_PI_DATA: u8 = 0x0Bu8
+pub const TOK_TEMPLATE_INSTANCE: u8 = 0x0Cu8
+pub const TOK_NORMAL_SUBSTITUTION: u8 = 0x0Du8
+pub const TOK_OPTIONAL_SUBSTITUTION: u8 = 0x0Eu8
+pub const TOK_FRAGMENT_HEADER: u8 = 0x0Fu8
+pub const TOK_MORE_FLAG: u8 = 0x40u8
+
+// ---------------------------------------------------------------------------
+// BinXml Value Type Constants (MS-EVEN6 §2.2.4.1)
+// ---------------------------------------------------------------------------
+
+pub const VAL_NULL: u8 = 0x00u8
+pub const VAL_STRING: u8 = 0x01u8
+pub const VAL_ANSI_STRING: u8 = 0x02u8
+pub const VAL_INT8: u8 = 0x03u8
+pub const VAL_UINT8: u8 = 0x04u8
+pub const VAL_INT16: u8 = 0x05u8
+pub const VAL_UINT16: u8 = 0x06u8
+pub const VAL_INT32: u8 = 0x07u8
+pub const VAL_UINT32: u8 = 0x08u8
+pub const VAL_INT64: u8 = 0x09u8
+pub const VAL_UINT64: u8 = 0x0Au8
+pub const VAL_REAL32: u8 = 0x0Bu8
+pub const VAL_REAL64: u8 = 0x0Cu8
+pub const VAL_BOOL: u8 = 0x0Du8
+pub const VAL_BINARY: u8 = 0x0Eu8
+pub const VAL_GUID: u8 = 0x0Fu8
+pub const VAL_SIZE_T: u8 = 0x10u8
+pub const VAL_FILETIME: u8 = 0x11u8
+pub const VAL_SYSTIME: u8 = 0x12u8
+pub const VAL_SID: u8 = 0x13u8
+pub const VAL_HEX_INT32: u8 = 0x14u8
+pub const VAL_HEX_INT64: u8 = 0x15u8
+pub const VAL_EVT_HANDLE: u8 = 0x20u8
+pub const VAL_BIN_XML: u8 = 0x21u8
+pub const VAL_EVT_XML: u8 = 0x23u8
+pub const VAL_ARRAY_FLAG: u8 = 0x80u8
+
+/// Anti-recursion depth limit across elements, templates, nested `BinXml`, and array expansions.
+pub const MAX_DEPTH: u32 = 32u32
+/// Maximum rendered XML output size per event record (16 MiB, matching `evtx 0.18.0`).
+pub const MAX_OUTPUT_BYTES: u64 = 16_777_216u64
+/// Fixed size of a `TemplateDefinition` header (`next_offset: 4 + guid: 16 + data_size: 4`).
+pub const TEMPLATE_DEF_HEADER_SIZE: u64 = 24u64
+/// Sentinel `DependencyId` indicating no substitution dependency (`0xFFFF`).
+pub const NO_DEPENDENCY: u16 = 0xFFFFu16
+/// Number of spaces per XML indentation level (matching `evtx 0.18.0`).
+priv const INDENT_WIDTH: u32 = 2u32
+
+/// Return `true` iff `ty` is a valid MS-EVEN6 `BinXml` value type code (`0x00..0x23` or `0x81..0x95`).
+@inline(always)
+pub fn is_valid_value_type(ty: u8) -> bool {
+    if ty <= VAL_HEX_INT64 {
+        return true
+    }
+    if ty == VAL_EVT_HANDLE || ty == VAL_BIN_XML || ty == VAL_EVT_XML {
+        return true
+    }
+    ty >= 0x81u8 && ty <= 0x95u8
+}
+
+/// Return `true` iff `ty` is an expandable array value type (`0x81..=0x95` excluding `BinaryArray` & `SizeTArray`).
+@inline(always)
+priv fn is_expandable_array_type(ty: u8) -> bool {
+    if (ty & VAL_ARRAY_FLAG) == 0u8 {
+        return false
+    }
+    let base: u8 = ty & 0x7Fu8
+    base >= VAL_STRING
+        && base <= VAL_HEX_INT64
+        && base != VAL_BINARY
+        && base != VAL_SIZE_T
+}
+
+// ---------------------------------------------------------------------------
+// Render Options & Reusable Scratch
+// ---------------------------------------------------------------------------
+
+/// XML rendering options (defaults match `evtx 0.18.0`: indented 2 spaces, XML declaration).
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub indent: bool
+    pub include_xml_decl: bool
+}
+
+/// Default `RenderOptions`: `indent = true`, `include_xml_decl = true` (matches `evtx 0.18.0`).
+@inline(always)
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions { indent: true, include_xml_decl: true }
+}
+
+/// Compact `RenderOptions`: `indent = false`, `include_xml_decl = true` (matches `ParserSettings::default().indent(false)`).
+@inline(always)
+pub fn RenderOptions.compact() -> RenderOptions {
+    RenderOptions { indent: false, include_xml_decl: true }
+}
+
+@derive(Copy, Eq)
+priv struct SubstSlot {
+    val_offset: u32
+    val_size: u16
+    val_type: u8
+    /// `1` when this slot is treated as NullType (either `VAL_NULL`, zero-sized fixed type, or empty `BinXml`).
+    is_null: u8
+}
+
+@derive(Copy, Eq)
+priv struct ArrayOverride {
+    slot_id: u16
+    item_idx: u32
+}
+
+/// Reusable scratch memory for rendering many EVTX records without per-record heap allocations.
+pub struct RenderScratch {
+    priv slots: Vec<SubstSlot>
+    priv overrides: Vec<ArrayOverride>
+    priv base_out_len: u64
+}
+
+/// Allocate a new reusable `RenderScratch`.
+pub fn RenderScratch.new() -> RenderScratch {
+    RenderScratch {
+        slots: Vec.with_capacity<SubstSlot>(64u64),
+        overrides: Vec.with_capacity<ArrayOverride>(4u64),
+        base_out_len: 0u64,
+    }
+}
+
+/// Clear scratch stacks for the next record while keeping backing capacities.
+@inline(always)
+priv fn RenderScratch.reset(mut s: RenderScratch, out_len: u64) {
+    s.slots.clear()
+    s.overrides.clear()
+    s.base_out_len = out_len
+}
+
+// ---------------------------------------------------------------------------
+// Public XML Rendering Entry Points
+// ---------------------------------------------------------------------------
+
+/// Render `record` to an indented XML string (matching `evtx 0.18.0` default output).
+pub fn render_record_xml(record: EvtxRecordView) -> str fails { EvtxError } {
+    render_record_xml_with(record, RenderOptions.default())?
+}
+
+/// Render `record` to an XML string with explicit `RenderOptions`.
+pub fn render_record_xml_with(record: EvtxRecordView, opts: RenderOptions) -> str fails { EvtxError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    render_record_xml_into(record, opts, mut out)?
+    std.bytes.to_str(out.view_of()) catch {
+        std.Malformed => { fail .InvalidUtf16 { offset: record.binxml_offset } }
+    }
+}
+
+/// Render `record` as UTF-8 XML bytes directly into `out`.
+pub fn render_record_xml_into(
+    record: EvtxRecordView,
+    opts: RenderOptions,
+    mut out: std.bytes.Bytes,
+) fails { EvtxError } {
+    let scratch: RenderScratch = RenderScratch.new()
+    render_record_xml_with_scratch(record, opts, mut scratch, mut out)?
+}
+
+/// Render `record` as UTF-8 XML bytes into `out`, reusing `scratch` across records to avoid
+/// per-record heap allocations.
+pub fn render_record_xml_with_scratch(
+    record: EvtxRecordView,
+    opts: RenderOptions,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) fails { EvtxError } {
+    scratch.reset(out.len())
+    if opts.include_xml_decl {
+        out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+    }
+    let start: u64 = record.binxml_offset
+    let end: u64 = checked_add_u64(start, record.binxml_size.to_u64())?
+    if end > record.chunk_data.len() {
+        fail .OffsetOutOfBounds { offset: end, len: record.chunk_data.len() }
+    }
+    let emitted_any: bool = render_record_stream(
+        record.chunk_data,
+        start,
+        end,
+        0u32,
+        0u32,
+        opts,
+        mut scratch,
+        mut out,
+    )?
+    if !emitted_any {
+        // Matches evtx 0.18.0 fail-soft behavior when a record stream contains only EOF.
+        out.push_str("<Event></Event>")
+        if opts.indent {
+            out.push_byte(10u8)
+        }
+    }
+    check_output_budget(scratch.base_out_len, out.len())?
+}
+
+@inline(always)
+priv fn check_output_budget(base_len: u64, cur_len: u64) fails { EvtxError } {
+    if cur_len >= base_len && (cur_len - base_len) > MAX_OUTPUT_BYTES {
+        fail .OutputLimitExceeded
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Character Encoding & XML Escaping Helpers
+// ---------------------------------------------------------------------------
+
+/// WHATWG Windows-1252 C1 mapping table for bytes `0x80..=0x9F`.
+priv const WIN1252_C1: [u32; 32] = [
+    0x20ACu32, 0x0081u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x008Du32, 0x017Du32, 0x008Fu32,
+    0x0090u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x009Du32, 0x017Eu32, 0x0178u32,
+]
+
+priv const HEX_LO: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+priv const HEX_HI: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+
+priv const SPACES_32: [u8; 32] = [32u8; 32]
+
+@inline(always)
+priv fn write_indent(mut out: std.bytes.Bytes, indent_on: bool, level: u32) {
+    if !indent_on || level == 0u32 {
+        return
+    }
+    let rem: u64 = level.to_u64()
+    while rem >= 32u64 {
+        out.push_bytes(SPACES_32)
+        rem -= 32u64
+    }
+    if rem > 0u64 {
+        out.push_bytes(SPACES_32[0u64..rem])
+    }
+}
+
+/// Write a validated XML name from UTF-16LE bytes to UTF-8 in `out` (ASCII fast path).
+pub fn write_utf16le_name_into(utf16le: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = utf16le.len() & ~1u64
+    while i < n {
+        let lo: u8 = utf16le[i]
+        let hi: u8 = utf16le[i + 1u64]
+        if hi == 0u8 && lo < 0x80u8 {
+            out.push_byte(lo)
+            i += 2u64
+        } else {
+            let u0: u32 = lo.to_u32() | (hi.to_u32() << 8u32)
+            i += 2u64
+            if u0 >= 0xD800u32 && u0 <= 0xDBFFu32 && i + 1u64 < n {
+                let u1: u32 = std.bytes.load_u16_le(utf16le, i).to_u32()
+                if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    i += 2u64
+                    let cp: u32 = 0x10000u32 + ((u0 - 0xD800u32) << 10u32) + (u1 - 0xDC00u32)
+                    let _ = out.push_scalar(cp)
+                    continue
+                }
+            }
+            let _ = out.push_scalar(u0)
+        }
+    }
+}
+
+/// Slice `utf16le` up to the first `0x0000` UTF-16 code unit.
+@inline(always)
+priv fn utf16le_until_nul(utf16le: [u8]) -> [u8] {
+    let n: u64 = utf16le.len() & ~1u64
+    let i: u64 = 0u64
+    while i < n {
+        if utf16le[i] == 0u8 && utf16le[i + 1u64] == 0u8 {
+            return utf16le[0u64..i]
+        }
+        i += 2u64
+    }
+    utf16le[0u64..n]
+}
+
+@inline(always)
+priv fn write_xml_escaped_ascii(b: u8, in_attr: bool, mut out: std.bytes.Bytes) {
+    if b == 38u8 {
+        out.push_str("&amp;")
+    } else if b == 60u8 {
+        out.push_str("&lt;")
+    } else if b == 62u8 {
+        out.push_str("&gt;")
+    } else if in_attr && b == 34u8 {
+        out.push_str("&quot;")
+    } else if in_attr && b == 39u8 {
+        out.push_str("&apos;")
+    } else if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+        out.push_byte(95u8) // '_'
+    } else {
+        out.push_byte(b)
+    }
+}
+
+/// Decode UTF-16LE bytes (stopping at first NUL) and append XML-escaped UTF-8 to `out`,
+/// matching `evtx 0.18.0` / Windows Event Log (invalid XML chars and lone surrogates -> `_`).
+pub fn write_utf16le_xml_into(utf16le: [u8], in_attr: bool, mut out: std.bytes.Bytes) {
+    let trimmed: [u8] = utf16le_until_nul(utf16le)
+    let i: u64 = 0u64
+    let n: u64 = trimmed.len()
+    while i < n {
+        let lo: u8 = trimmed[i]
+        let hi: u8 = trimmed[i + 1u64]
+        if hi == 0u8 && lo < 0x80u8 {
+            if lo >= 32u8 && lo != 38u8 && lo != 60u8 && lo != 62u8
+                && (!in_attr || (lo != 34u8 && lo != 39u8))
+            {
+                out.push_byte(lo)
+            } else {
+                write_xml_escaped_ascii(lo, in_attr, mut out)
+            }
+            i += 2u64
+        } else {
+            let u0: u32 = lo.to_u32() | (hi.to_u32() << 8u32)
+            i += 2u64
+            if u0 >= 0xD800u32 && u0 <= 0xDBFFu32 {
+                if i + 1u64 < n {
+                    let u1: u32 = std.bytes.load_u16_le(trimmed, i).to_u32()
+                    if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                        i += 2u64
+                        let cp: u32 = 0x10000u32 + ((u0 - 0xD800u32) << 10u32) + (u1 - 0xDC00u32)
+                        let _ = out.push_scalar(cp)
+                        continue
+                    }
+                }
+                // Lone high surrogate -> '_' in XML mode.
+                out.push_byte(95u8)
+            } else if u0 >= 0xDC00u32 && u0 <= 0xDFFFu32 {
+                // Lone low surrogate -> '_' in XML mode.
+                out.push_byte(95u8)
+            } else if u0 == 0xFFFEu32 || u0 == 0xFFFFu32 {
+                out.push_byte(95u8)
+            } else {
+                let _ = out.push_scalar(u0)
+            }
+        }
+    }
+}
+
+/// Decode UTF-16LE bytes (stopping at first NUL) for CDATA / PI data: no entity escaping,
+/// invalid XML chars become `_`, and lone surrogates become U+FFFD (`evtx 0.18.0` parity).
+priv fn write_utf16le_raw_xml_into(utf16le: [u8], mut out: std.bytes.Bytes) {
+    let trimmed: [u8] = utf16le_until_nul(utf16le)
+    let i: u64 = 0u64
+    let n: u64 = trimmed.len()
+    while i < n {
+        let u0: u32 = std.bytes.load_u16_le(trimmed, i).to_u32()
+        i += 2u64
+        if u0 < 0x80u32 {
+            let b: u8 = u0.to_u8()
+            if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+                out.push_byte(95u8)
+            } else {
+                out.push_byte(b)
+            }
+        } else if u0 >= 0xD800u32 && u0 <= 0xDBFFu32 {
+            if i + 1u64 < n {
+                let u1: u32 = std.bytes.load_u16_le(trimmed, i).to_u32()
+                if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    i += 2u64
+                    let cp: u32 = 0x10000u32 + ((u0 - 0xD800u32) << 10u32) + (u1 - 0xDC00u32)
+                    let _ = out.push_scalar(cp)
+                    continue
+                }
+            }
+            let _ = out.push_scalar(0xFFFDu32)
+        } else if u0 >= 0xDC00u32 && u0 <= 0xDFFFu32 {
+            let _ = out.push_scalar(0xFFFDu32)
+        } else if u0 == 0xFFFEu32 || u0 == 0xFFFFu32 {
+            out.push_byte(95u8)
+        } else {
+            let _ = out.push_scalar(u0)
+        }
+    }
+}
+
+/// Decode Windows-1252 `AnsiString` bytes (dropping NULs) and append XML-escaped UTF-8 to `out`.
+pub fn write_ansi_win1252_xml_into(bytes: [u8], in_attr: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        let b: u8 = bytes[i]
+        i += 1u64
+        if b == 0u8 {
+            continue
+        }
+        if b < 0x80u8 {
+            write_xml_escaped_ascii(b, in_attr, mut out)
+        } else if b < 0xA0u8 {
+            let cp: u32 = WIN1252_C1[(b - 0x80u8).to_u64()]
+            let _ = out.push_scalar(cp)
+        } else {
+            let _ = out.push_scalar(b.to_u32())
+        }
+    }
+}
+
+/// Append `0x` + minimal lowercase hex digits (`0x0` for 0) matching `evtx 0.18.0`.
+pub fn write_hex_prefixed_u64_into(value: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(48u8) // '0'
+    out.push_byte(120u8) // 'x'
+    if value == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    let v: u64 = value
+    let pos: u64 = 16u64
+    while v > 0u64 {
+        pos -= 1u64
+        buf[pos] = HEX_LO[(v & 0x0Fu64)]
+        v = v >> 4u64
+    }
+    out.push_bytes(buf[pos..16u64])
+}
+
+/// Append uppercase hex bytes (2 chars per byte, matching `evtx` `BinaryType`).
+pub fn write_hex_bytes_upper_into(bytes: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        let b: u8 = bytes[i]
+        out.push_byte(HEX_HI[(b >> 4u8).to_u64()])
+        out.push_byte(HEX_HI[(b & 0x0Fu8).to_u64()])
+        i += 1u64
+    }
+}
+
+priv fn write_f32_into(bits: u32, mut out: std.bytes.Bytes) {
+    let f: f32 = std.f32.from_bits(bits)
+    let tmp: str = ""
+    std.text.push_f32_shortest(mut tmp, f)
+    out.push_str(tmp)
+}
+
+priv fn write_f64_into(bits: u64, mut out: std.bytes.Bytes) {
+    let f: f64 = std.f64.from_bits(bits)
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, f)
+    out.push_str(tmp)
+}
+
+priv fn is_predefined_xml_entity(utf16le: [u8]) -> bool {
+    let n: u64 = utf16le.len()
+    if n == 4u64 {
+        // "lt" or "gt"
+        let u0: u16 = std.bytes.load_u16_le(utf16le, 0u64)
+        let u1: u16 = std.bytes.load_u16_le(utf16le, 2u64)
+        return (u0 == 108u16 || u0 == 103u16) && u1 == 116u16
+    }
+    if n == 6u64 {
+        // "amp"
+        return std.bytes.load_u16_le(utf16le, 0u64) == 97u16
+            && std.bytes.load_u16_le(utf16le, 2u64) == 109u16
+            && std.bytes.load_u16_le(utf16le, 4u64) == 112u16
+    }
+    if n == 8u64 {
+        let u0: u16 = std.bytes.load_u16_le(utf16le, 0u64)
+        let u1: u16 = std.bytes.load_u16_le(utf16le, 2u64)
+        let u2: u16 = std.bytes.load_u16_le(utf16le, 4u64)
+        let u3: u16 = std.bytes.load_u16_le(utf16le, 6u64)
+        // "quot" or "apos"
+        if u0 == 113u16 && u1 == 117u16 && u2 == 111u16 && u3 == 116u16 {
+            return true
+        }
+        return u0 == 97u16 && u1 == 112u16 && u2 == 111u16 && u3 == 115u16
+    }
+    false
+}
+
+priv fn is_xml_reserved_pi_name(utf16le: [u8]) -> bool {
+    if utf16le.len() != 6u64 {
+        return false
+    }
+    let u0: u16 = std.bytes.load_u16_le(utf16le, 0u64)
+    let u1: u16 = std.bytes.load_u16_le(utf16le, 2u64)
+    let u2: u16 = std.bytes.load_u16_le(utf16le, 4u64)
+    (u0 == 120u16 || u0 == 88u16)
+        && (u1 == 109u16 || u1 == 77u16)
+        && (u2 == 108u16 || u2 == 76u16)
+}
+
+// ---------------------------------------------------------------------------
+// Name Reference & Value Deserialization Helpers
+// ---------------------------------------------------------------------------
+
+/// Read a chunk-relative 4-byte name reference and skip any inline string entry that
+/// immediately follows when `pos_after_u32 == name_offset`.
+priv fn read_name_ref(
+    chunk_data: [u8],
+    pos: u64,
+    end: u64,
+) -> (u32, u64) fails { EvtxError } {
+    if end - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: end - pos }
+    }
+    let name_offset: u32 = std.bytes.load_u32_le(chunk_data, pos)
+    let next_pos: u64 = pos + 4u64
+    if next_pos == name_offset.to_u64() {
+        // Inline string entry: next_off(4) + hash(2) + char_count(2) + chars(2*n) + nul(2)
+        if chunk_data.len() - next_pos < 10u64 {
+            fail .Truncated { needed: 10u64, available: chunk_data.len() - next_pos }
+        }
+        let char_count: u64 = std.bytes.load_u16_le(chunk_data, next_pos + 6u64).to_u64()
+        let entry_size: u64 = 10u64 + char_count * 2u64
+        if entry_size > chunk_data.len() - next_pos {
+            fail .Truncated { needed: entry_size, available: chunk_data.len() - next_pos }
+        }
+        next_pos += entry_size
+    }
+    (name_offset, next_pos)
+}
+
+/// Measure the exact byte length of an unsized inline `Value` token (`0x05`/`0x45`) payload
+/// starting at `pos` (after reading `value_type`), returning `(payload_start, payload_len, next_pos)`.
+priv fn measure_unsized_value(
+    chunk_data: [u8],
+    ty: u8,
+    pos: u64,
+    end: u64,
+) -> (u64, u64, u64) fails { EvtxError } {
+    let rem: u64 = end - pos
+    match ty {
+        VAL_NULL => (pos, 0u64, pos),
+        VAL_STRING => {
+            if rem < 2u64 {
+                fail .Truncated { needed: 2u64, available: rem }
+            }
+            let chars: u64 = std.bytes.load_u16_le(chunk_data, pos).to_u64()
+            let blen: u64 = chars * 2u64
+            if blen > rem - 2u64 {
+                fail .Truncated { needed: blen, available: rem - 2u64 }
+            }
+            (pos + 2u64, blen, pos + 2u64 + blen)
+        }
+        VAL_INT8 | VAL_UINT8 => {
+            if rem < 1u64 { fail .Truncated { needed: 1u64, available: rem } }
+            (pos, 1u64, pos + 1u64)
+        }
+        VAL_INT16 | VAL_UINT16 => {
+            if rem < 2u64 { fail .Truncated { needed: 2u64, available: rem } }
+            (pos, 2u64, pos + 2u64)
+        }
+        VAL_INT32 | VAL_UINT32 | VAL_REAL32 | VAL_BOOL | VAL_HEX_INT32 => {
+            if rem < 4u64 { fail .Truncated { needed: 4u64, available: rem } }
+            (pos, 4u64, pos + 4u64)
+        }
+        VAL_INT64 | VAL_UINT64 | VAL_REAL64 | VAL_FILETIME | VAL_HEX_INT64 => {
+            if rem < 8u64 { fail .Truncated { needed: 8u64, available: rem } }
+            (pos, 8u64, pos + 8u64)
+        }
+        VAL_GUID | VAL_SYSTIME => {
+            if rem < 16u64 { fail .Truncated { needed: 16u64, available: rem } }
+            (pos, 16u64, pos + 16u64)
+        }
+        VAL_SID => {
+            if rem < 8u64 { fail .Truncated { needed: 8u64, available: rem } }
+            let sub_count: u64 = chunk_data[pos + 1u64].to_u64()
+            let total: u64 = 8u64 + sub_count * 4u64
+            if total > rem { fail .Truncated { needed: total, available: rem } }
+            (pos, total, pos + total)
+        }
+        VAL_BIN_XML => {
+            if rem < 2u64 { fail .Truncated { needed: 2u64, available: rem } }
+            let blen: u64 = std.bytes.load_u16_le(chunk_data, pos).to_u64()
+            if blen > rem - 2u64 { fail .Truncated { needed: blen, available: rem - 2u64 } }
+            (pos + 2u64, blen, pos + 2u64 + blen)
+        }
+        _ => {
+            fail .InvalidValueType { value_type: ty, offset: pos }
+        }
+    }
+}
+
+/// Fixed element width in bytes for fixed-width scalar/array base types (`0` if variable-length).
+@inline(always)
+priv fn fixed_scalar_width(base_ty: u8) -> u64 {
+    match base_ty {
+        VAL_INT8 | VAL_UINT8 => 1u64,
+        VAL_INT16 | VAL_UINT16 => 2u64,
+        VAL_INT32 | VAL_UINT32 | VAL_REAL32 | VAL_BOOL | VAL_HEX_INT32 => 4u64,
+        VAL_INT64 | VAL_UINT64 | VAL_REAL64 | VAL_FILETIME | VAL_HEX_INT64 => 8u64,
+        VAL_GUID | VAL_SYSTIME => 16u64,
+        _ => 0u64,
+    }
+}
+
+/// Count the number of elements in an expandable array value slice.
+priv fn array_item_count(ty: u8, bytes: [u8], offset: u64) -> u64 fails { EvtxError } {
+    if bytes.len() == 0u64 {
+        return 0u64
+    }
+    let base: u8 = ty & 0x7Fu8
+    if base == VAL_STRING {
+        let even_len: u64 = bytes.len() & ~1u64
+        let count: u64 = 0u64
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i < even_len {
+            if bytes[i] == 0u8 && bytes[i + 1u64] == 0u8 {
+                count += 1u64
+                start = i + 2u64
+            }
+            i += 2u64
+        }
+        if start < even_len {
+            count += 1u64
+        }
+        return count
+    }
+    if base == VAL_ANSI_STRING {
+        let end: u64 = bytes.len()
+        if end > 0u64 && bytes[end - 1u64] == 0u8 {
+            end -= 1u64
+        }
+        let count: u64 = 1u64
+        let i: u64 = 0u64
+        while i < end {
+            if bytes[i] == 0u8 {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        return count
+    }
+    if base == VAL_SID {
+        let count: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos < bytes.len() {
+            let (_, used): (SidView, u64) = SidView.parse(bytes[pos..bytes.len()])?
+            pos += used
+            count += 1u64
+        }
+        return count
+    }
+    let w: u64 = fixed_scalar_width(base)
+    if w == 0u64 || (bytes.len() % w) != 0u64 {
+        fail .InvalidValueType { value_type: ty, offset: offset }
+    }
+    bytes.len() / w
+}
+
+/// Extract the raw byte slice of item `item_idx` from an array value slice.
+priv fn array_item_slice(ty: u8, bytes: [u8], item_idx: u64, offset: u64) -> [u8] fails { EvtxError } {
+    let base: u8 = ty & 0x7Fu8
+    if base == VAL_STRING {
+        let even_len: u64 = bytes.len() & ~1u64
+        let cur: u64 = 0u64
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i < even_len {
+            if bytes[i] == 0u8 && bytes[i + 1u64] == 0u8 {
+                if cur == item_idx {
+                    return bytes[start..i]
+                }
+                cur += 1u64
+                start = i + 2u64
+            }
+            i += 2u64
+        }
+        if start < even_len && cur == item_idx {
+            return bytes[start..even_len]
+        }
+        fail .OffsetOutOfBounds { offset: item_idx, len: cur }
+    }
+    if base == VAL_ANSI_STRING {
+        let end: u64 = bytes.len()
+        if end > 0u64 && bytes[end - 1u64] == 0u8 {
+            end -= 1u64
+        }
+        let cur: u64 = 0u64
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i < end {
+            if bytes[i] == 0u8 {
+                if cur == item_idx {
+                    return bytes[start..i]
+                }
+                cur += 1u64
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+        if cur == item_idx {
+            return bytes[start..end]
+        }
+        fail .OffsetOutOfBounds { offset: item_idx, len: cur }
+    }
+    if base == VAL_SID {
+        let cur: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos < bytes.len() {
+            let (sv, used): (SidView, u64) = SidView.parse(bytes[pos..bytes.len()])?
+            if cur == item_idx {
+                return sv.bytes
+            }
+            pos += used
+            cur += 1u64
+        }
+        fail .OffsetOutOfBounds { offset: item_idx, len: cur }
+    }
+    let w: u64 = fixed_scalar_width(base)
+    if w == 0u64 || (bytes.len() % w) != 0u64 {
+        fail .InvalidValueType { value_type: ty, offset: offset }
+    }
+    let at: u64 = item_idx * w
+    if at + w > bytes.len() {
+        fail .OffsetOutOfBounds { offset: at + w, len: bytes.len() }
+    }
+    bytes[at..at + w]
+}
+
+/// Return `true` if a scalar value is considered empty for `OptionalSubstitution` or empty-attribute omission.
+priv fn scalar_is_empty(ty: u8, bytes: [u8]) -> bool {
+    match ty {
+        VAL_NULL => true,
+        VAL_STRING => utf16le_until_nul(bytes).len() == 0u64,
+        VAL_ANSI_STRING => {
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                if bytes[i] != 0u8 {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        }
+        VAL_BINARY | VAL_BIN_XML => bytes.len() == 0u64,
+        _ => {
+            if is_expandable_array_type(ty) {
+                return bytes.len() == 0u64
+            }
+            false
+        }
+    }
+}
+
+/// Render a scalar `BinXml` value slice into `out` as XML-escaped text.
+priv fn render_scalar_value_into(
+    ty: u8,
+    bytes: [u8],
+    offset: u64,
+    in_attr: bool,
+    mut out: std.bytes.Bytes,
+) fails { EvtxError } {
+    match ty {
+        VAL_NULL => {}
+        VAL_STRING => {
+            if (bytes.len() & 1u64) != 0u64 {
+                fail .InvalidUtf16 { offset: offset }
+            }
+            write_utf16le_xml_into(bytes, in_attr, mut out)
+        }
+        VAL_ANSI_STRING => {
+            write_ansi_win1252_xml_into(bytes, in_attr, mut out)
+        }
+        VAL_INT8 => {
+            if bytes.len() < 1u64 { fail .Truncated { needed: 1u64, available: bytes.len() } }
+            out.push_i64(bytes[0u64].to_i8().to_i64())
+        }
+        VAL_UINT8 => {
+            if bytes.len() < 1u64 { fail .Truncated { needed: 1u64, available: bytes.len() } }
+            out.push_u64(bytes[0u64].to_u64())
+        }
+        VAL_INT16 => {
+            if bytes.len() < 2u64 { fail .Truncated { needed: 2u64, available: bytes.len() } }
+            out.push_i64(std.bytes.load_i16_le(bytes, 0u64).to_i64())
+        }
+        VAL_UINT16 => {
+            if bytes.len() < 2u64 { fail .Truncated { needed: 2u64, available: bytes.len() } }
+            out.push_u64(std.bytes.load_u16_le(bytes, 0u64).to_u64())
+        }
+        VAL_INT32 => {
+            if bytes.len() < 4u64 { fail .Truncated { needed: 4u64, available: bytes.len() } }
+            out.push_i64(std.bytes.load_i32_le(bytes, 0u64).to_i64())
+        }
+        VAL_UINT32 => {
+            if bytes.len() < 4u64 { fail .Truncated { needed: 4u64, available: bytes.len() } }
+            out.push_u64(std.bytes.load_u32_le(bytes, 0u64).to_u64())
+        }
+        VAL_INT64 => {
+            if bytes.len() < 8u64 { fail .Truncated { needed: 8u64, available: bytes.len() } }
+            out.push_i64(std.bytes.load_i64_le(bytes, 0u64))
+        }
+        VAL_UINT64 => {
+            if bytes.len() < 8u64 { fail .Truncated { needed: 8u64, available: bytes.len() } }
+            out.push_u64(std.bytes.load_u64_le(bytes, 0u64))
+        }
+        VAL_REAL32 => {
+            if bytes.len() < 4u64 { fail .Truncated { needed: 4u64, available: bytes.len() } }
+            write_f32_into(std.bytes.load_u32_le(bytes, 0u64), mut out)
+        }
+        VAL_REAL64 => {
+            if bytes.len() < 8u64 { fail .Truncated { needed: 8u64, available: bytes.len() } }
+            write_f64_into(std.bytes.load_u64_le(bytes, 0u64), mut out)
+        }
+        VAL_BOOL => {
+            if bytes.len() < 4u64 { fail .Truncated { needed: 4u64, available: bytes.len() } }
+            let raw: i32 = std.bytes.load_i32_le(bytes, 0u64)
+            if raw == 0i32 {
+                out.push_str("false")
+            } else if raw == 1i32 {
+                out.push_str("true")
+            } else {
+                // Windows writes bitmasks in some bool slots; preserve raw integer like evtx 0.18.0.
+                out.push_i64(raw.to_i64())
+            }
+        }
+        VAL_BINARY => {
+            write_hex_bytes_upper_into(bytes, mut out)
+        }
+        VAL_GUID => {
+            format_guid_bytes_braced_lower_into(bytes, mut out)?
+        }
+        VAL_SIZE_T => {
+            if bytes.len() == 4u64 {
+                write_hex_prefixed_u64_into(std.bytes.load_u32_le(bytes, 0u64).to_u64(), mut out)
+            } else if bytes.len() == 8u64 {
+                write_hex_prefixed_u64_into(std.bytes.load_u64_le(bytes, 0u64), mut out)
+            } else {
+                fail .InvalidValueType { value_type: ty, offset: offset }
+            }
+        }
+        VAL_FILETIME => {
+            if bytes.len() < 8u64 { fail .Truncated { needed: 8u64, available: bytes.len() } }
+            format_filetime_windows_into(std.bytes.load_u64_le(bytes, 0u64), mut out)
+        }
+        VAL_SYSTIME => {
+            let st: SysTime = SysTime.parse(bytes)?
+            format_datetime_windows_into(st.to_fields(), mut out)
+        }
+        VAL_SID => {
+            let (sv, _): (SidView, u64) = SidView.parse(bytes)?
+            sv.format_into(mut out)
+        }
+        VAL_HEX_INT32 => {
+            if bytes.len() < 4u64 { fail .Truncated { needed: 4u64, available: bytes.len() } }
+            write_hex_prefixed_u64_into(std.bytes.load_u32_le(bytes, 0u64).to_u64(), mut out)
+        }
+        VAL_HEX_INT64 => {
+            if bytes.len() < 8u64 { fail .Truncated { needed: 8u64, available: bytes.len() } }
+            write_hex_prefixed_u64_into(std.bytes.load_u64_le(bytes, 0u64), mut out)
+        }
+        _ => {
+            if is_expandable_array_type(ty) {
+                let count: u64 = array_item_count(ty, bytes, offset)?
+                let base: u8 = ty & 0x7Fu8
+                let k: u64 = 0u64
+                while k < count {
+                    if k > 0u64 {
+                        out.push_byte(44u8) // ','
+                    }
+                    let item: [u8] = array_item_slice(ty, bytes, k, offset)?
+                    render_scalar_value_into(base, item, offset, in_attr, mut out)?
+                    k += 1u64
+                }
+            } else {
+                fail .InvalidValueType { value_type: ty, offset: offset }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Substitution Lookup & Template Instance Parsing
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn lookup_slot(scratch: RenderScratch, slot_base: u64, slot_count: u64, id: u16) -> Option<SubstSlot> {
+    let idx: u64 = id.to_u64()
+    if idx >= slot_count {
+        return .None
+    }
+    .Some(scratch.slots[slot_base + idx])
+}
+
+@inline(always)
+priv fn find_array_override(scratch: RenderScratch, slot_id: u16) -> Option<u32> {
+    let i: u64 = scratch.overrides.len()
+    while i > 0u64 {
+        i -= 1u64
+        let ov: ArrayOverride = scratch.overrides[i]
+        if ov.slot_id == slot_id {
+            return .Some(ov.item_idx)
+        }
+    }
+    .None
+}
+
+/// Return `true` iff a `BinXmlType` substitution byte slice contains at least one element.
+priv fn binxml_slice_has_element(chunk_data: [u8], off: u64, len: u64) -> bool {
+    if len == 0u64 || off > chunk_data.len() || len > chunk_data.len() - off {
+        return false
+    }
+    let pos: u64 = off
+    let end: u64 = off + len
+    if pos + 4u64 <= end && chunk_data[pos] == TOK_FRAGMENT_HEADER {
+        pos += 4u64
+    }
+    if pos >= end {
+        return false
+    }
+    let tok: u8 = chunk_data[pos]
+    tok == TOK_OPEN_START_ELEMENT
+        || tok == TOK_OPEN_START_ELEMENT_ATTRS
+        || tok == TOK_TEMPLATE_INSTANCE
+}
+
+/// Parse a `TemplateInstance` token body (starting at `pos`, right after `0x0C`),
+/// push its validated substitution slots onto `scratch.slots`, and return
+/// `(template_def_offset, slot_base, slot_count, has_any_array, next_pos)`.
+priv fn parse_template_instance(
+    chunk_data: [u8],
+    pos0: u64,
+    end: u64,
+    mut scratch: RenderScratch,
+) -> (u32, u64, u64, bool, u64) fails { EvtxError } {
+    let pos: u64 = pos0
+    if end - pos < 9u64 {
+        fail .Truncated { needed: 9u64, available: end - pos }
+    }
+    // unknown(1) + template_id(4) + template_def_offset(4)
+    let def_offset: u32 = std.bytes.load_u32_le(chunk_data, pos + 5u64)
+    pos += 9u64
+
+    // Inline template definition sits right at `pos == def_offset`; skip its 24B header + body.
+    if pos == def_offset.to_u64() {
+        if chunk_data.len() - pos < TEMPLATE_DEF_HEADER_SIZE {
+            fail .Truncated { needed: TEMPLATE_DEF_HEADER_SIZE, available: chunk_data.len() - pos }
+        }
+        let body_size: u64 = std.bytes.load_u32_le(chunk_data, pos + 20u64).to_u64()
+        let skip_end: u64 = checked_add_u64(pos + TEMPLATE_DEF_HEADER_SIZE, body_size)?
+        if skip_end > chunk_data.len() {
+            fail .OffsetOutOfBounds { offset: skip_end, len: chunk_data.len() }
+        }
+        pos = skip_end
+    }
+
+    if chunk_data.len() - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: chunk_data.len() - pos }
+    }
+    let num_subs: u64 = std.bytes.load_u32_le(chunk_data, pos).to_u64()
+    pos += 4u64
+    let desc_bytes: u64 = checked_mul_u64(num_subs, 4u64)?
+    if desc_bytes > chunk_data.len() - pos {
+        fail .Truncated { needed: desc_bytes, available: chunk_data.len() - pos }
+    }
+    let desc_start: u64 = pos
+    pos += desc_bytes
+
+    let slot_base: u64 = scratch.slots.len()
+    let has_any_array: bool = false
+    let i: u64 = 0u64
+    while i < num_subs {
+        let d_off: u64 = desc_start + i * 4u64
+        let sz: u16 = std.bytes.load_u16_le(chunk_data, d_off)
+        let ty: u8 = chunk_data[d_off + 2u64]
+        if !is_valid_value_type(ty) {
+            fail .InvalidValueType { value_type: ty, offset: d_off + 2u64 }
+        }
+        let sz_u64: u64 = sz.to_u64()
+        if sz_u64 > chunk_data.len() - pos {
+            fail .Truncated { needed: sz_u64, available: chunk_data.len() - pos }
+        }
+        let val_off: u64 = pos
+        pos += sz_u64
+
+        // Validate sized payload invariants matching `evtx 0.18.0`.
+        let is_null: u8 = 0u8
+        if ty == VAL_NULL {
+            is_null = 1u8
+        } else if ty == VAL_STRING {
+            if (sz_u64 & 1u64) != 0u64 {
+                fail .InvalidUtf16 { offset: val_off }
+            }
+        } else if ty == VAL_BIN_XML {
+            if sz_u64 == 0u64 || !binxml_slice_has_element(chunk_data, val_off, sz_u64) {
+                is_null = 1u8
+            }
+        } else if ty == VAL_SIZE_T {
+            if sz_u64 == 0u64 {
+                is_null = 1u8
+            } else if sz_u64 != 4u64 && sz_u64 != 8u64 {
+                fail .InvalidValueType { value_type: ty, offset: val_off }
+            }
+        } else if ty == VAL_SID {
+            if sz_u64 == 0u64 {
+                is_null = 1u8
+            } else {
+                let (_, used): (SidView, u64) = SidView.parse(chunk_data[val_off..val_off + sz_u64])?
+                if used > sz_u64 {
+                    fail .Truncated { needed: used, available: sz_u64 }
+                }
+            }
+        } else if is_expandable_array_type(ty) {
+            if sz_u64 > 0u64 {
+                let count: u64 = array_item_count(ty, chunk_data[val_off..val_off + sz_u64], val_off)?
+                if count > 0u64 {
+                    has_any_array = true
+                }
+            }
+        } else {
+            let w: u64 = fixed_scalar_width(ty)
+            if w > 0u64 {
+                if sz_u64 == 0u64 {
+                    is_null = 1u8
+                } else if sz_u64 < w {
+                    fail .Truncated { needed: w, available: sz_u64 }
+                }
+            }
+        }
+
+        scratch.slots.push(SubstSlot {
+            val_offset: val_off.to_u32(),
+            val_size: sz,
+            val_type: ty,
+            is_null: is_null,
+        })
+        i += 1u64
+    }
+    (def_offset, slot_base, num_subs, has_any_array, pos)
+}
+
+// ---------------------------------------------------------------------------
+// Token Skipping & Element Lookahead Helpers
+// ---------------------------------------------------------------------------
+
+/// Skip a balanced `OpenStartElement` starting right at the token byte `0x01`/`0x41`.
+priv fn skip_element(
+    chunk_data: [u8],
+    pos0: u64,
+    end: u64,
+    has_dep_id: bool,
+    depth: u32,
+) -> u64 fails { EvtxError } {
+    if depth > MAX_DEPTH {
+        fail .MaxDepthExceeded { depth: depth }
+    }
+    let pos: u64 = pos0
+    if pos >= end {
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    let tok: u8 = chunk_data[pos]
+    let has_attrs: bool = (tok & TOK_MORE_FLAG) != 0u8
+    pos += 1u64
+    if has_dep_id {
+        if end - pos < 2u64 { fail .Truncated { needed: 2u64, available: end - pos } }
+        pos += 2u64
+    }
+    if end - pos < 4u64 { fail .Truncated { needed: 4u64, available: end - pos } }
+    pos += 4u64 // data_size
+    let (_, after_name): (u32, u64) = read_name_ref(chunk_data, pos, end)?
+    pos = after_name
+    if has_attrs {
+        if end - pos < 4u64 { fail .Truncated { needed: 4u64, available: end - pos } }
+        pos += 4u64 // attr_list_size
+    }
+    // Skip attributes until CloseStartElement (0x02) or CloseEmptyElement (0x03).
+    while pos < end {
+        let t: u8 = chunk_data[pos]
+        if t == TOK_CLOSE_EMPTY_ELEMENT {
+            return pos + 1u64
+        }
+        if t == TOK_CLOSE_START_ELEMENT {
+            pos += 1u64
+            break
+        }
+        pos = skip_non_element_token(chunk_data, pos, end)?
+    }
+    // Skip children until matching EndElement (0x04).
+    while pos < end {
+        let t: u8 = chunk_data[pos]
+        if t == TOK_END_ELEMENT {
+            return pos + 1u64
+        }
+        if t == TOK_OPEN_START_ELEMENT || t == TOK_OPEN_START_ELEMENT_ATTRS {
+            pos = skip_element(chunk_data, pos, end, has_dep_id, depth + 1u32)?
+        } else if t == TOK_TEMPLATE_INSTANCE {
+            pos = skip_template_instance(chunk_data, pos + 1u64, end)?
+        } else {
+            pos = skip_non_element_token(chunk_data, pos, end)?
+        }
+    }
+    fail .InvalidBinXmlStructure { offset: pos }
+}
+
+priv fn skip_template_instance(chunk_data: [u8], pos0: u64, end: u64) -> u64 fails { EvtxError } {
+    let pos: u64 = pos0
+    if end - pos < 9u64 {
+        fail .Truncated { needed: 9u64, available: end - pos }
+    }
+    let def_offset: u32 = std.bytes.load_u32_le(chunk_data, pos + 5u64)
+    pos += 9u64
+    if pos == def_offset.to_u64() {
+        if chunk_data.len() - pos < TEMPLATE_DEF_HEADER_SIZE {
+            fail .Truncated { needed: TEMPLATE_DEF_HEADER_SIZE, available: chunk_data.len() - pos }
+        }
+        let body_size: u64 = std.bytes.load_u32_le(chunk_data, pos + 20u64).to_u64()
+        let skip_end: u64 = checked_add_u64(pos + TEMPLATE_DEF_HEADER_SIZE, body_size)?
+        if skip_end > chunk_data.len() {
+            fail .OffsetOutOfBounds { offset: skip_end, len: chunk_data.len() }
+        }
+        pos = skip_end
+    }
+    if chunk_data.len() - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: chunk_data.len() - pos }
+    }
+    let num_subs: u64 = std.bytes.load_u32_le(chunk_data, pos).to_u64()
+    pos += 4u64
+    let desc_bytes: u64 = checked_mul_u64(num_subs, 4u64)?
+    if desc_bytes > chunk_data.len() - pos {
+        fail .Truncated { needed: desc_bytes, available: chunk_data.len() - pos }
+    }
+    let desc_start: u64 = pos
+    pos += desc_bytes
+    let i: u64 = 0u64
+    while i < num_subs {
+        let sz: u64 = std.bytes.load_u16_le(chunk_data, desc_start + i * 4u64).to_u64()
+        if sz > chunk_data.len() - pos {
+            fail .Truncated { needed: sz, available: chunk_data.len() - pos }
+        }
+        pos += sz
+        i += 1u64
+    }
+    pos
+}
+
+priv fn skip_non_element_token(chunk_data: [u8], pos0: u64, end: u64) -> u64 fails { EvtxError } {
+    if pos0 >= end {
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    let tok: u8 = chunk_data[pos0]
+    let pos: u64 = pos0 + 1u64
+    match tok {
+        TOK_ATTRIBUTE | TOK_ATTRIBUTE_MORE | TOK_ENTITY_REF | TOK_ENTITY_REF_MORE | TOK_PI_TARGET => {
+            let (_, next_p): (u32, u64) = read_name_ref(chunk_data, pos, end)?
+            next_p
+        }
+        TOK_VALUE | TOK_VALUE_MORE => {
+            if pos >= end { fail .Truncated { needed: 1u64, available: 0u64 } }
+            let ty: u8 = chunk_data[pos]
+            let (_, _, next_p): (u64, u64, u64) = measure_unsized_value(chunk_data, ty, pos + 1u64, end)?
+            next_p
+        }
+        TOK_CDATA_SECTION | TOK_CDATA_SECTION_MORE | TOK_PI_DATA => {
+            if end - pos < 2u64 { fail .Truncated { needed: 2u64, available: end - pos } }
+            let chars: u64 = std.bytes.load_u16_le(chunk_data, pos).to_u64()
+            let blen: u64 = chars * 2u64
+            if blen > end - (pos + 2u64) { fail .Truncated { needed: blen, available: end - (pos + 2u64) } }
+            pos + 2u64 + blen
+        }
+        TOK_CHAR_REF | TOK_CHAR_REF_MORE => {
+            if end - pos < 2u64 { fail .Truncated { needed: 2u64, available: end - pos } }
+            pos + 2u64
+        }
+        TOK_NORMAL_SUBSTITUTION | TOK_OPTIONAL_SUBSTITUTION => {
+            if end - pos < 3u64 { fail .Truncated { needed: 3u64, available: end - pos } }
+            pos + 3u64
+        }
+        TOK_FRAGMENT_HEADER => {
+            if end - pos < 3u64 { fail .Truncated { needed: 3u64, available: end - pos } }
+            pos + 3u64
+        }
+        _ => {
+            fail .InvalidToken { token: tok, offset: pos0 }
+        }
+    }
+}
+
+/// Scan an element's direct children (starting right after `CloseStartElement`) to determine
+/// whether at least one rendered element child exists (controls indented multi-line vs inline tags).
+priv fn children_have_rendered_element(
+    chunk_data: [u8],
+    pos0: u64,
+    end: u64,
+    has_dep_id: bool,
+    slot_base: u64,
+    slot_count: u64,
+    depth: u32,
+    scratch: RenderScratch,
+) -> bool fails { EvtxError } {
+    let pos: u64 = pos0
+    while pos < end {
+        let tok: u8 = chunk_data[pos]
+        if tok == TOK_END_ELEMENT {
+            return false
+        }
+        if tok == TOK_OPEN_START_ELEMENT || tok == TOK_OPEN_START_ELEMENT_ATTRS {
+            if has_dep_id {
+                if end - (pos + 1u64) < 2u64 {
+                    fail .Truncated { needed: 2u64, available: end - (pos + 1u64) }
+                }
+                let dep: u16 = std.bytes.load_u16_le(chunk_data, pos + 1u64)
+                if dep != NO_DEPENDENCY {
+                    if lookup_slot(scratch, slot_base, slot_count, dep) is .Some(sl) {
+                        if sl.is_null != 0u8 {
+                            pos = skip_element(chunk_data, pos, end, has_dep_id, depth + 1u32)?
+                            continue
+                        }
+                    }
+                }
+            }
+            return true
+        }
+        if tok == TOK_TEMPLATE_INSTANCE {
+            return true
+        }
+        if tok == TOK_NORMAL_SUBSTITUTION || tok == TOK_OPTIONAL_SUBSTITUTION {
+            if end - (pos + 1u64) < 3u64 {
+                fail .Truncated { needed: 3u64, available: end - (pos + 1u64) }
+            }
+            let sub_id: u16 = std.bytes.load_u16_le(chunk_data, pos + 1u64)
+            if lookup_slot(scratch, slot_base, slot_count, sub_id) is .Some(sl) {
+                if sl.val_type == VAL_BIN_XML && sl.is_null == 0u8 {
+                    return true
+                }
+            }
+            pos += 4u64
+            continue
+        }
+        if tok == TOK_VALUE || tok == TOK_VALUE_MORE {
+            if pos + 1u64 >= end { fail .Truncated { needed: 1u64, available: 0u64 } }
+            let ty: u8 = chunk_data[pos + 1u64]
+            let (p_start, p_len, next_p): (u64, u64, u64) = measure_unsized_value(chunk_data, ty, pos + 2u64, end)?
+            if ty == VAL_BIN_XML && binxml_slice_has_element(chunk_data, p_start, p_len) {
+                return true
+            }
+            pos = next_p
+            continue
+        }
+        pos = skip_non_element_token(chunk_data, pos, end)?
+    }
+    false
+}
+
+/// Find the first un-overridden expandable array substitution referenced directly by an
+/// element (in its children first, then its attributes, matching `array_expand.rs` scan order).
+priv fn find_first_unexpanded_array_in_element(
+    chunk_data: [u8],
+    after_open_hdr: u64,
+    end: u64,
+    has_dep_id: bool,
+    slot_base: u64,
+    slot_count: u64,
+    depth: u32,
+    scratch: RenderScratch,
+) -> Option<(u16, u64)> fails { EvtxError } {
+    // First locate CloseStartElement or CloseEmptyElement while remembering attribute range.
+    let attr_start: u64 = after_open_hdr
+    let pos: u64 = after_open_hdr
+    let is_empty: bool = false
+    while pos < end {
+        let t: u8 = chunk_data[pos]
+        if t == TOK_CLOSE_EMPTY_ELEMENT {
+            is_empty = true
+            break
+        }
+        if t == TOK_CLOSE_START_ELEMENT {
+            break
+        }
+        pos = skip_non_element_token(chunk_data, pos, end)?
+    }
+    let attr_end: u64 = pos
+
+    // 1. Scan direct children first (left-to-right).
+    if !is_empty && pos < end {
+        let cpos: u64 = pos + 1u64
+        while cpos < end {
+            let t: u8 = chunk_data[cpos]
+            if t == TOK_END_ELEMENT {
+                break
+            }
+            if t == TOK_NORMAL_SUBSTITUTION || t == TOK_OPTIONAL_SUBSTITUTION {
+                if end - (cpos + 1u64) < 3u64 {
+                    fail .Truncated { needed: 3u64, available: end - (cpos + 1u64) }
+                }
+                let sid: u16 = std.bytes.load_u16_le(chunk_data, cpos + 1u64)
+                if find_array_override(scratch, sid) is .None {
+                    if lookup_slot(scratch, slot_base, slot_count, sid) is .Some(sl) {
+                        if sl.is_null == 0u8 && is_expandable_array_type(sl.val_type) && sl.val_size > 0u16 {
+                            let voff: u64 = sl.val_offset.to_u64()
+                            let cnt: u64 = array_item_count(sl.val_type, chunk_data[voff..voff + sl.val_size.to_u64()], voff)?
+                            if cnt > 0u64 {
+                                return .Some((sid, cnt))
+                            }
+                        }
+                    }
+                }
+                cpos += 4u64
+            } else if t == TOK_OPEN_START_ELEMENT || t == TOK_OPEN_START_ELEMENT_ATTRS {
+                cpos = skip_element(chunk_data, cpos, end, has_dep_id, depth + 1u32)?
+            } else if t == TOK_TEMPLATE_INSTANCE {
+                cpos = skip_template_instance(chunk_data, cpos + 1u64, end)?
+            } else {
+                cpos = skip_non_element_token(chunk_data, cpos, end)?
+            }
+        }
+    }
+
+    // 2. Scan attributes (left-to-right).
+    let apos: u64 = attr_start
+    while apos < attr_end {
+        let t: u8 = chunk_data[apos]
+        if t == TOK_NORMAL_SUBSTITUTION || t == TOK_OPTIONAL_SUBSTITUTION {
+            if attr_end - (apos + 1u64) < 3u64 {
+                fail .Truncated { needed: 3u64, available: attr_end - (apos + 1u64) }
+            }
+            let sid: u16 = std.bytes.load_u16_le(chunk_data, apos + 1u64)
+            if find_array_override(scratch, sid) is .None {
+                if lookup_slot(scratch, slot_base, slot_count, sid) is .Some(sl) {
+                    if sl.is_null == 0u8 && is_expandable_array_type(sl.val_type) && sl.val_size > 0u16 {
+                        let voff: u64 = sl.val_offset.to_u64()
+                        let cnt: u64 = array_item_count(sl.val_type, chunk_data[voff..voff + sl.val_size.to_u64()], voff)?
+                        if cnt > 0u64 {
+                            return .Some((sid, cnt))
+                        }
+                    }
+                }
+            }
+            apos += 4u64
+        } else {
+            apos = skip_non_element_token(chunk_data, apos, attr_end)?
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Core Streaming BinXml -> XML Renderer
+// ---------------------------------------------------------------------------
+
+/// Render a record-level or embedded `BinXml` stream (`chunk_data[start..end]`) at `indent_level`.
+/// Returns `true` if at least one top-level element was emitted.
+priv fn render_record_stream(
+    chunk_data: [u8],
+    start: u64,
+    end: u64,
+    indent_level: u32,
+    depth: u32,
+    opts: RenderOptions,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) -> bool fails { EvtxError } {
+    if depth > MAX_DEPTH {
+        fail .MaxDepthExceeded { depth: depth }
+    }
+    let pos: u64 = start
+    let emitted: bool = false
+    while pos < end {
+        let tok: u8 = chunk_data[pos]
+        if tok == TOK_EOF {
+            break
+        }
+        if tok == TOK_FRAGMENT_HEADER {
+            if end - pos < 4u64 {
+                fail .Truncated { needed: 4u64, available: end - pos }
+            }
+            pos += 4u64
+            continue
+        }
+        if tok == TOK_TEMPLATE_INSTANCE {
+            pos = render_template_instance(
+                chunk_data,
+                pos + 1u64,
+                end,
+                indent_level,
+                depth + 1u32,
+                opts,
+                mut scratch,
+                mut out,
+            )?
+            emitted = true
+            continue
+        }
+        if tok == TOK_OPEN_START_ELEMENT || tok == TOK_OPEN_START_ELEMENT_ATTRS {
+            pos = render_element(
+                chunk_data,
+                pos,
+                end,
+                false,
+                0u64,
+                0u64,
+                false,
+                indent_level,
+                depth + 1u32,
+                true,
+                opts,
+                mut scratch,
+                mut out,
+            )?
+            emitted = true
+            continue
+        }
+        fail .InvalidToken { token: tok, offset: pos }
+    }
+    emitted
+}
+
+/// Instantiate and render a `TemplateInstance` whose body starts at `pos0` (after `0x0C`).
+priv fn render_template_instance(
+    chunk_data: [u8],
+    pos0: u64,
+    end: u64,
+    indent_level: u32,
+    depth: u32,
+    opts: RenderOptions,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { EvtxError } {
+    if depth > MAX_DEPTH {
+        fail .MaxDepthExceeded { depth: depth }
+    }
+    let (def_offset, slot_base, slot_count, has_any_array, next_pos): (u32, u64, u64, bool, u64) =
+        parse_template_instance(chunk_data, pos0, end, mut scratch)?
+
+    // Resolve TemplateDefinition header at `def_offset`.
+    let def_off: u64 = def_offset.to_u64()
+    if def_off > chunk_data.len() || chunk_data.len() - def_off < TEMPLATE_DEF_HEADER_SIZE {
+        scratch.slots.truncate(slot_base)
+        fail .OffsetOutOfBounds { offset: def_off, len: chunk_data.len() }
+    }
+    let body_size: u64 = std.bytes.load_u32_le(chunk_data, def_off + 20u64).to_u64()
+    let body_start: u64 = def_off + TEMPLATE_DEF_HEADER_SIZE
+    let body_end: u64 = checked_add_u64(body_start, body_size)?
+    if body_end > chunk_data.len() {
+        scratch.slots.truncate(slot_base)
+        fail .OffsetOutOfBounds { offset: body_end, len: chunk_data.len() }
+    }
+
+    // Walk template definition stream (FragmentHeader + single root element + EOF).
+    let tpos: u64 = body_start
+    if tpos + 4u64 <= body_end && chunk_data[tpos] == TOK_FRAGMENT_HEADER {
+        tpos += 4u64
+    }
+    if tpos >= body_end {
+        scratch.slots.truncate(slot_base)
+        fail .InvalidBinXmlStructure { offset: tpos }
+    }
+    let root_tok: u8 = chunk_data[tpos]
+    if root_tok != TOK_OPEN_START_ELEMENT && root_tok != TOK_OPEN_START_ELEMENT_ATTRS {
+        scratch.slots.truncate(slot_base)
+        fail .InvalidBinXmlStructure { offset: tpos }
+    }
+    let after_root: u64 = render_element(
+        chunk_data,
+        tpos,
+        body_end,
+        true,
+        slot_base,
+        slot_count,
+        has_any_array,
+        indent_level,
+        depth + 1u32,
+        true,
+        opts,
+        mut scratch,
+        mut out,
+    )?
+    // Ensure no extra root elements follow inside a template definition.
+    if after_root < body_end && chunk_data[after_root] != TOK_EOF {
+        scratch.slots.truncate(slot_base)
+        fail .InvalidBinXmlStructure { offset: after_root }
+    }
+    scratch.slots.truncate(slot_base)
+    next_pos
+}
+
+/// Render a substitution token (`0x0D` / `0x0E`) inside an attribute or inline text context.
+/// Returns `true` if a non-empty value was emitted.
+priv fn render_subst_inline(
+    chunk_data: [u8],
+    sub_id: u16,
+    optional: bool,
+    slot_base: u64,
+    slot_count: u64,
+    in_attr: bool,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) -> bool fails { EvtxError } {
+    let .Some(sl) = lookup_slot(scratch, slot_base, slot_count, sub_id) else {
+        return false
+    }
+    if sl.is_null != 0u8 {
+        return false
+    }
+    let voff: u64 = sl.val_offset.to_u64()
+    let vlen: u64 = sl.val_size.to_u64()
+    let vbytes: [u8] = chunk_data[voff..voff + vlen]
+    if sl.val_type == VAL_BIN_XML {
+        if in_attr {
+            fail .InvalidBinXmlStructure { offset: voff }
+        }
+        return false
+    }
+    if find_array_override(scratch, sub_id) is .Some(item_idx) {
+        let base_ty: u8 = sl.val_type & 0x7Fu8
+        let item: [u8] = array_item_slice(sl.val_type, vbytes, item_idx.to_u64(), voff)?
+        if scalar_is_empty(base_ty, item) {
+            return false
+        }
+        let before: u64 = out.len()
+        render_scalar_value_into(base_ty, item, voff, in_attr, mut out)?
+        return out.len() > before
+    }
+    if optional && scalar_is_empty(sl.val_type, vbytes) {
+        return false
+    }
+    if scalar_is_empty(sl.val_type, vbytes) {
+        return false
+    }
+    let before: u64 = out.len()
+    render_scalar_value_into(sl.val_type, vbytes, voff, in_attr, mut out)?
+    out.len() > before
+}
+
+/// Write a CDATA section (`<![CDATA[...]]>`) splitting any `]]>` sequence across sections.
+priv fn write_cdata_element_into(utf16le: [u8], mut out: std.bytes.Bytes) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(utf16le.len() / 2u64 + 8u64)
+    write_utf16le_raw_xml_into(utf16le, mut tmp)
+    let raw: [u8] = tmp.view_of()
+    out.push_str("<![CDATA[")
+    let i: u64 = 0u64
+    let run: u64 = 0u64
+    let n: u64 = raw.len()
+    while i + 2u64 < n {
+        if raw[i] == 93u8 && raw[i + 1u64] == 93u8 && raw[i + 2u64] == 62u8 {
+            out.push_bytes(raw[run..i + 2u64])
+            out.push_str("]]><![CDATA[")
+            run = i + 2u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out.push_bytes(raw[run..n])
+    out.push_str("]]>")
+}
+
+/// Write a Processing Instruction (`<?target?>` or `<?target data?>`) escaping any `?>` in data.
+priv fn write_pi_into(
+    target_utf16le: [u8],
+    data_utf16le: Option<[u8]>,
+    offset: u64,
+    mut out: std.bytes.Bytes,
+) fails { EvtxError } {
+    if is_xml_reserved_pi_name(target_utf16le) {
+        fail .InvalidXmlName { offset: offset }
+    }
+    out.push_str("<?")
+    write_utf16le_name_into(target_utf16le, mut out)
+    if data_utf16le is .Some(d_u16) {
+        out.push_byte(32u8)
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d_u16.len() / 2u64 + 8u64)
+        write_utf16le_raw_xml_into(d_u16, mut tmp)
+        let raw: [u8] = tmp.view_of()
+        let i: u64 = 0u64
+        let run: u64 = 0u64
+        let n: u64 = raw.len()
+        while i + 1u64 < n {
+            if raw[i] == 63u8 && raw[i + 1u64] == 62u8 {
+                out.push_bytes(raw[run..i + 1u64])
+                out.push_byte(32u8)
+                run = i + 1u64
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        out.push_bytes(raw[run..n])
+    }
+    out.push_str("?>")
+}
+
+/// Write a `CharRef` (`&#<dec>;` for legal XML 1.0 chars, else `_`).
+priv fn write_char_ref_into(ch: u16, mut out: std.bytes.Bytes) {
+    let valid: bool = ch == 0x09u16
+        || ch == 0x0Au16
+        || ch == 0x0Du16
+        || (ch >= 0x20u16 && ch <= 0xD7FFu16)
+        || (ch >= 0xE000u16 && ch <= 0xFFFDu16)
+    if valid {
+        out.push_str("&#")
+        out.push_u64(ch.to_u64())
+        out.push_byte(59u8)
+    } else {
+        out.push_byte(95u8)
+    }
+}
+
+/// Write an `EntityRef` (`&name;` for the 5 XML predefined entities, `&amp;name;` otherwise).
+priv fn write_entity_ref_into(utf16le: [u8], mut out: std.bytes.Bytes) {
+    if is_predefined_xml_entity(utf16le) {
+        out.push_byte(38u8)
+    } else {
+        out.push_str("&amp;")
+    }
+    write_utf16le_name_into(utf16le, mut out)
+    out.push_byte(59u8)
+}
+
+/// Render a single `OpenStartElement` starting at `pos0` (the `0x01`/`0x41` token byte).
+/// Returns the byte position immediately after the element's `CloseEmptyElement` or `EndElement`.
+priv fn render_element(
+    chunk_data: [u8],
+    pos0: u64,
+    end: u64,
+    has_dep_id: bool,
+    slot_base: u64,
+    slot_count: u64,
+    has_any_array: bool,
+    indent_level: u32,
+    depth: u32,
+    is_root_elem: bool,
+    opts: RenderOptions,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { EvtxError } {
+    if depth > MAX_DEPTH {
+        fail .MaxDepthExceeded { depth: depth }
+    }
+    check_output_budget(scratch.base_out_len, out.len())?
+
+    let pos: u64 = pos0
+    let open_tok: u8 = chunk_data[pos]
+    let has_attrs: bool = (open_tok & TOK_MORE_FLAG) != 0u8
+    pos += 1u64
+
+    if has_dep_id {
+        if end - pos < 2u64 {
+            fail .Truncated { needed: 2u64, available: end - pos }
+        }
+        let dep_id: u16 = std.bytes.load_u16_le(chunk_data, pos)
+        pos += 2u64
+        if !is_root_elem && dep_id != NO_DEPENDENCY {
+            if lookup_slot(scratch, slot_base, slot_count, dep_id) is .Some(sl) {
+                if sl.is_null != 0u8 {
+                    return skip_element(chunk_data, pos0, end, has_dep_id, depth)?
+                }
+            }
+        }
+    }
+
+    if end - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: end - pos }
+    }
+    pos += 4u64 // data_size
+    let (name_off, after_name): (u32, u64) = read_name_ref(chunk_data, pos, end)?
+    let elem_name: ChunkNameView = read_chunk_name_entry(chunk_data, name_off)?
+    pos = after_name
+
+    if has_attrs {
+        if end - pos < 4u64 {
+            fail .Truncated { needed: 4u64, available: end - pos }
+        }
+        pos += 4u64 // attr_list_size
+    }
+
+    // MS-EVEN6 §3.1.4.7.5 Array substitution expansion: repeat containing element per array item.
+    if has_any_array && slot_count > 0u64 {
+        if find_first_unexpanded_array_in_element(
+            chunk_data, pos, end, has_dep_id, slot_base, slot_count, depth, scratch,
+        )? is .Some((arr_slot_id, arr_len)) {
+            let final_end: u64 = pos0
+            let k: u64 = 0u64
+            while k < arr_len {
+                scratch.overrides.push(ArrayOverride { slot_id: arr_slot_id, item_idx: k.to_u32() })
+                let end_k: u64 = render_element(
+                    chunk_data, pos0, end, has_dep_id, slot_base, slot_count, true,
+                    indent_level, depth + 1u32, is_root_elem, opts, mut scratch, mut out,
+                )?
+                scratch.overrides.truncate(scratch.overrides.len() - 1u64)
+                final_end = end_k
+                k += 1u64
+            }
+            return final_end
+        }
+    }
+
+    // Emit opening tag `<Name`.
+    write_indent(mut out, opts.indent, indent_level)
+    out.push_byte(60u8) // '<'
+    write_utf16le_name_into(elem_name.utf16le, mut out)
+
+    // Parse & render attributes until CloseStartElement (0x02) or CloseEmptyElement (0x03).
+    loop {
+        if pos >= end {
+            fail .InvalidBinXmlStructure { offset: pos }
+        }
+        let tok: u8 = chunk_data[pos]
+        if tok == TOK_CLOSE_EMPTY_ELEMENT {
+            out.push_str("/>")
+            if opts.indent {
+                out.push_byte(10u8)
+            }
+            return pos + 1u64
+        }
+        if tok == TOK_CLOSE_START_ELEMENT {
+            pos += 1u64
+            break
+        }
+        if tok == TOK_ATTRIBUTE || tok == TOK_ATTRIBUTE_MORE {
+            let (attr_name_off, after_aname): (u32, u64) = read_name_ref(chunk_data, pos + 1u64, end)?
+            let attr_name: ChunkNameView = read_chunk_name_entry(chunk_data, attr_name_off)?
+            pos = after_aname
+
+            let rollback: u64 = out.len()
+            out.push_byte(32u8) // ' '
+            write_utf16le_name_into(attr_name.utf16le, mut out)
+            out.push_str("=\"")
+            let val_start: u64 = out.len()
+            let has_nonempty: bool = false
+
+            while pos < end {
+                let vt: u8 = chunk_data[pos]
+                if vt == TOK_ATTRIBUTE
+                    || vt == TOK_ATTRIBUTE_MORE
+                    || vt == TOK_CLOSE_START_ELEMENT
+                    || vt == TOK_CLOSE_EMPTY_ELEMENT
+                {
+                    break
+                }
+                if vt == TOK_VALUE || vt == TOK_VALUE_MORE {
+                    if pos + 1u64 >= end { fail .Truncated { needed: 1u64, available: 0u64 } }
+                    let vty: u8 = chunk_data[pos + 1u64]
+                    let (ps, plen, np): (u64, u64, u64) = measure_unsized_value(chunk_data, vty, pos + 2u64, end)?
+                    if vty == VAL_BIN_XML {
+                        fail .InvalidBinXmlStructure { offset: pos }
+                    }
+                    let vbytes: [u8] = chunk_data[ps..ps + plen]
+                    if !scalar_is_empty(vty, vbytes) {
+                        render_scalar_value_into(vty, vbytes, ps, true, mut out)?
+                        has_nonempty = true
+                    }
+                    pos = np
+                } else if vt == TOK_NORMAL_SUBSTITUTION || vt == TOK_OPTIONAL_SUBSTITUTION {
+                    if end - (pos + 1u64) < 3u64 {
+                        fail .Truncated { needed: 3u64, available: end - (pos + 1u64) }
+                    }
+                    let sub_id: u16 = std.bytes.load_u16_le(chunk_data, pos + 1u64)
+                    let decl_ty: u8 = chunk_data[pos + 3u64]
+                    if !is_valid_value_type(decl_ty) {
+                        fail .InvalidValueType { value_type: decl_ty, offset: pos + 3u64 }
+                    }
+                    if render_subst_inline(
+                        chunk_data, sub_id, vt == TOK_OPTIONAL_SUBSTITUTION,
+                        slot_base, slot_count, true, mut scratch, mut out,
+                    )? {
+                        has_nonempty = true
+                    }
+                    pos += 4u64
+                } else if vt == TOK_ENTITY_REF || vt == TOK_ENTITY_REF_MORE {
+                    let (eref_off, np): (u32, u64) = read_name_ref(chunk_data, pos + 1u64, end)?
+                    let ename: ChunkNameView = read_chunk_name_entry(chunk_data, eref_off)?
+                    write_entity_ref_into(ename.utf16le, mut out)
+                    has_nonempty = true
+                    pos = np
+                } else if vt == TOK_CHAR_REF || vt == TOK_CHAR_REF_MORE {
+                    if end - (pos + 1u64) < 2u64 { fail .Truncated { needed: 2u64, available: end - (pos + 1u64) } }
+                    write_char_ref_into(std.bytes.load_u16_le(chunk_data, pos + 1u64), mut out)
+                    has_nonempty = true
+                    pos += 3u64
+                } else if vt == TOK_CDATA_SECTION || vt == TOK_CDATA_SECTION_MORE {
+                    if end - (pos + 1u64) < 2u64 { fail .Truncated { needed: 2u64, available: end - (pos + 1u64) } }
+                    let chars: u64 = std.bytes.load_u16_le(chunk_data, pos + 1u64).to_u64()
+                    let blen: u64 = chars * 2u64
+                    if blen > end - (pos + 3u64) { fail .Truncated { needed: blen, available: end - (pos + 3u64) } }
+                    write_utf16le_xml_into(chunk_data[pos + 3u64..pos + 3u64 + blen], true, mut out)
+                    has_nonempty = true
+                    pos += 3u64 + blen
+                } else {
+                    fail .InvalidBinXmlStructure { offset: pos }
+                }
+            }
+
+            if !has_nonempty && out.len() == val_start {
+                out.truncate(rollback)
+            } else {
+                out.push_byte(34u8) // '"'
+            }
+            continue
+        }
+        fail .InvalidBinXmlStructure { offset: pos }
+    }
+
+    // Close opening tag `>` and render children.
+    out.push_byte(62u8) // '>'
+    if pos >= end {
+        fail .InvalidBinXmlStructure { offset: pos }
+    }
+
+    // Fast path 1: empty element closed with EndElement (`<X></X>`).
+    if chunk_data[pos] == TOK_END_ELEMENT {
+        out.push_str("</")
+        write_utf16le_name_into(elem_name.utf16le, mut out)
+        out.push_byte(62u8)
+        if opts.indent {
+            out.push_byte(10u8)
+        }
+        return pos + 1u64
+    }
+
+    // Fast path 2: single scalar substitution followed immediately by EndElement (`<Data>val</Data>`).
+    let peek_tok: u8 = chunk_data[pos]
+    if (peek_tok == TOK_NORMAL_SUBSTITUTION || peek_tok == TOK_OPTIONAL_SUBSTITUTION)
+        && pos + 4u64 < end
+        && chunk_data[pos + 4u64] == TOK_END_ELEMENT
+    {
+        let sub_id: u16 = std.bytes.load_u16_le(chunk_data, pos + 1u64)
+        let decl_ty: u8 = chunk_data[pos + 3u64]
+        if !is_valid_value_type(decl_ty) {
+            fail .InvalidValueType { value_type: decl_ty, offset: pos + 3u64 }
+        }
+        let is_embedded_elem: bool = if lookup_slot(scratch, slot_base, slot_count, sub_id) is .Some(sl) {
+            sl.val_type == VAL_BIN_XML && sl.is_null == 0u8
+        } else {
+            false
+        }
+        if !is_embedded_elem {
+            let _ = render_subst_inline(
+                chunk_data, sub_id, peek_tok == TOK_OPTIONAL_SUBSTITUTION,
+                slot_base, slot_count, false, mut scratch, mut out,
+            )?
+            out.push_str("</")
+            write_utf16le_name_into(elem_name.utf16le, mut out)
+            out.push_byte(62u8)
+            if opts.indent {
+                out.push_byte(10u8)
+            }
+            return pos + 5u64
+        }
+    }
+
+    let has_elem_child: bool = children_have_rendered_element(
+        chunk_data, pos, end, has_dep_id, slot_base, slot_count, depth, scratch,
+    )?
+
+    if has_elem_child {
+        if opts.indent {
+            out.push_byte(10u8)
+        }
+        let child_indent: u32 = indent_level + INDENT_WIDTH
+        while pos < end {
+            let ct: u8 = chunk_data[pos]
+            if ct == TOK_END_ELEMENT {
+                pos += 1u64
+                write_indent(mut out, opts.indent, indent_level)
+                out.push_str("</")
+                write_utf16le_name_into(elem_name.utf16le, mut out)
+                out.push_byte(62u8)
+                if opts.indent {
+                    out.push_byte(10u8)
+                }
+                check_output_budget(scratch.base_out_len, out.len())?
+                return pos
+            }
+            if ct == TOK_OPEN_START_ELEMENT || ct == TOK_OPEN_START_ELEMENT_ATTRS {
+                pos = render_element(
+                    chunk_data, pos, end, has_dep_id, slot_base, slot_count, has_any_array,
+                    child_indent, depth + 1u32, false, opts, mut scratch, mut out,
+                )?
+            } else if ct == TOK_TEMPLATE_INSTANCE {
+                pos = render_template_instance(
+                    chunk_data, pos + 1u64, end, child_indent, depth + 1u32,
+                    opts, mut scratch, mut out,
+                )?
+            } else if ct == TOK_NORMAL_SUBSTITUTION || ct == TOK_OPTIONAL_SUBSTITUTION {
+                if end - (pos + 1u64) < 3u64 {
+                    fail .Truncated { needed: 3u64, available: end - (pos + 1u64) }
+                }
+                let sub_id: u16 = std.bytes.load_u16_le(chunk_data, pos + 1u64)
+                let decl_ty: u8 = chunk_data[pos + 3u64]
+                if !is_valid_value_type(decl_ty) {
+                    fail .InvalidValueType { value_type: decl_ty, offset: pos + 3u64 }
+                }
+                if lookup_slot(scratch, slot_base, slot_count, sub_id) is .Some(sl) {
+                    if sl.is_null == 0u8 {
+                        let voff: u64 = sl.val_offset.to_u64()
+                        let vlen: u64 = sl.val_size.to_u64()
+                        if sl.val_type == VAL_BIN_XML {
+                            let _ = render_record_stream(
+                                chunk_data, voff, voff + vlen, child_indent, depth + 1u32,
+                                opts, mut scratch, mut out,
+                            )?
+                        } else {
+                            let line_start: u64 = out.len()
+                            write_indent(mut out, opts.indent, child_indent)
+                            let text_start: u64 = out.len()
+                            let wrote: bool = render_subst_inline(
+                                chunk_data, sub_id, ct == TOK_OPTIONAL_SUBSTITUTION,
+                                slot_base, slot_count, false, mut scratch, mut out,
+                            )?
+                            if wrote || out.len() > text_start {
+                                if opts.indent { out.push_byte(10u8) }
+                            } else {
+                                out.truncate(line_start)
+                            }
+                        }
+                    }
+                }
+                pos += 4u64
+            } else if ct == TOK_VALUE || ct == TOK_VALUE_MORE {
+                if pos + 1u64 >= end { fail .Truncated { needed: 1u64, available: 0u64 } }
+                let vty: u8 = chunk_data[pos + 1u64]
+                let (ps, plen, np): (u64, u64, u64) = measure_unsized_value(chunk_data, vty, pos + 2u64, end)?
+                if vty == VAL_BIN_XML {
+                    if plen > 0u64 {
+                        let _ = render_record_stream(
+                            chunk_data, ps, ps + plen, child_indent, depth + 1u32,
+                            opts, mut scratch, mut out,
+                        )?
+                    }
+                } else {
+                    write_indent(mut out, opts.indent, child_indent)
+                    render_scalar_value_into(vty, chunk_data[ps..ps + plen], ps, false, mut out)?
+                    if opts.indent { out.push_byte(10u8) }
+                }
+                pos = np
+            } else if ct == TOK_ENTITY_REF || ct == TOK_ENTITY_REF_MORE {
+                let (eref_off, np): (u32, u64) = read_name_ref(chunk_data, pos + 1u64, end)?
+                let ename: ChunkNameView = read_chunk_name_entry(chunk_data, eref_off)?
+                write_indent(mut out, opts.indent, child_indent)
+                write_entity_ref_into(ename.utf16le, mut out)
+                if opts.indent { out.push_byte(10u8) }
+                pos = np
+            } else if ct == TOK_CHAR_REF || ct == TOK_CHAR_REF_MORE {
+                if end - (pos + 1u64) < 2u64 { fail .Truncated { needed: 2u64, available: end - (pos + 1u64) } }
+                write_indent(mut out, opts.indent, child_indent)
+                write_char_ref_into(std.bytes.load_u16_le(chunk_data, pos + 1u64), mut out)
+                if opts.indent { out.push_byte(10u8) }
+                pos += 3u64
+            } else if ct == TOK_CDATA_SECTION || ct == TOK_CDATA_SECTION_MORE {
+                if end - (pos + 1u64) < 2u64 { fail .Truncated { needed: 2u64, available: end - (pos + 1u64) } }
+                let chars: u64 = std.bytes.load_u16_le(chunk_data, pos + 1u64).to_u64()
+                let blen: u64 = chars * 2u64
+                if blen > end - (pos + 3u64) { fail .Truncated { needed: blen, available: end - (pos + 3u64) } }
+                write_indent(mut out, opts.indent, child_indent)
+                write_cdata_element_into(chunk_data[pos + 3u64..pos + 3u64 + blen], mut out)
+                if opts.indent { out.push_byte(10u8) }
+                pos += 3u64 + blen
+            } else if ct == TOK_PI_TARGET || ct == TOK_PI_DATA {
+                pos = skip_non_element_token(chunk_data, pos, end)?
+            } else {
+                fail .InvalidToken { token: ct, offset: pos }
+            }
+        }
+        fail .InvalidBinXmlStructure { offset: pos }
+    }
+
+    // Inline content (no element children): render tokens directly between `<Name>` and `</Name>`.
+    while pos < end {
+        let ct: u8 = chunk_data[pos]
+        if ct == TOK_END_ELEMENT {
+            pos += 1u64
+            out.push_str("</")
+            write_utf16le_name_into(elem_name.utf16le, mut out)
+            out.push_byte(62u8)
+            if opts.indent {
+                out.push_byte(10u8)
+            }
+            check_output_budget(scratch.base_out_len, out.len())?
+            return pos
+        }
+        if ct == TOK_VALUE || ct == TOK_VALUE_MORE {
+            if pos + 1u64 >= end { fail .Truncated { needed: 1u64, available: 0u64 } }
+            let vty: u8 = chunk_data[pos + 1u64]
+            let (ps, plen, np): (u64, u64, u64) = measure_unsized_value(chunk_data, vty, pos + 2u64, end)?
+            if vty != VAL_BIN_XML {
+                render_scalar_value_into(vty, chunk_data[ps..ps + plen], ps, false, mut out)?
+            }
+            pos = np
+        } else if ct == TOK_NORMAL_SUBSTITUTION || ct == TOK_OPTIONAL_SUBSTITUTION {
+            if end - (pos + 1u64) < 3u64 {
+                fail .Truncated { needed: 3u64, available: end - (pos + 1u64) }
+            }
+            let sub_id: u16 = std.bytes.load_u16_le(chunk_data, pos + 1u64)
+            let decl_ty: u8 = chunk_data[pos + 3u64]
+            if !is_valid_value_type(decl_ty) {
+                fail .InvalidValueType { value_type: decl_ty, offset: pos + 3u64 }
+            }
+            let _ = render_subst_inline(
+                chunk_data, sub_id, ct == TOK_OPTIONAL_SUBSTITUTION,
+                slot_base, slot_count, false, mut scratch, mut out,
+            )?
+            pos += 4u64
+        } else if ct == TOK_ENTITY_REF || ct == TOK_ENTITY_REF_MORE {
+            let (eref_off, np): (u32, u64) = read_name_ref(chunk_data, pos + 1u64, end)?
+            let ename: ChunkNameView = read_chunk_name_entry(chunk_data, eref_off)?
+            write_entity_ref_into(ename.utf16le, mut out)
+            pos = np
+        } else if ct == TOK_CHAR_REF || ct == TOK_CHAR_REF_MORE {
+            if end - (pos + 1u64) < 2u64 { fail .Truncated { needed: 2u64, available: end - (pos + 1u64) } }
+            write_char_ref_into(std.bytes.load_u16_le(chunk_data, pos + 1u64), mut out)
+            pos += 3u64
+        } else if ct == TOK_CDATA_SECTION || ct == TOK_CDATA_SECTION_MORE {
+            if end - (pos + 1u64) < 2u64 { fail .Truncated { needed: 2u64, available: end - (pos + 1u64) } }
+            let chars: u64 = std.bytes.load_u16_le(chunk_data, pos + 1u64).to_u64()
+            let blen: u64 = chars * 2u64
+            if blen > end - (pos + 3u64) { fail .Truncated { needed: blen, available: end - (pos + 3u64) } }
+            write_cdata_element_into(chunk_data[pos + 3u64..pos + 3u64 + blen], mut out)
+            pos += 3u64 + blen
+        } else if ct == TOK_PI_TARGET {
+            let pi_off: u64 = pos
+            let (t_off, np): (u32, u64) = read_name_ref(chunk_data, pos + 1u64, end)?
+            let tname: ChunkNameView = read_chunk_name_entry(chunk_data, t_off)?
+            pos = np
+            if pos < end && chunk_data[pos] == TOK_PI_DATA {
+                if end - (pos + 1u64) < 2u64 { fail .Truncated { needed: 2u64, available: end - (pos + 1u64) } }
+                let chars: u64 = std.bytes.load_u16_le(chunk_data, pos + 1u64).to_u64()
+                let blen: u64 = chars * 2u64
+                if blen > end - (pos + 3u64) { fail .Truncated { needed: blen, available: end - (pos + 3u64) } }
+                write_pi_into(tname.utf16le, .Some(chunk_data[pos + 3u64..pos + 3u64 + blen]), pi_off, mut out)?
+                pos += 3u64 + blen
+            } else {
+                write_pi_into(tname.utf16le, .None, pi_off, mut out)?
+            }
+        } else if ct == TOK_PI_DATA {
+            fail .InvalidBinXmlStructure { offset: pos }
+        } else if ct == TOK_OPEN_START_ELEMENT || ct == TOK_OPEN_START_ELEMENT_ATTRS {
+            // Skipped dependent child element.
+            pos = skip_element(chunk_data, pos, end, has_dep_id, depth + 1u32)?
+        } else {
+            fail .InvalidToken { token: ct, offset: pos }
+        }
+    }
+    fail .InvalidBinXmlStructure { offset: pos }
+}

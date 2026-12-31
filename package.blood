@@ -1,0 +1,14 @@
+/// Pure Blood Windows Event Log (`.evtx` ElfFile / ElfChnk) and Binary XML (`BinXml`)
+/// codec over `[u8]`: 4 KiB file header and 64 KiB chunk header parsing with IEEE CRC-32
+/// verification, zero-allocation streaming views (`EvtxFileView`, `ChunkIter`, `RecordIter`),
+/// exact Windows FILETIME/SYSTEMTIME/GUID/SID decoding, complete `BinXml` token & value
+/// decoder (`0x00..0x21` + arrays `0x80`) with XML rendering compatible with `evtx 0.18.0`,
+/// and canonical `EvtxWriter` emitting multi-chunk `.evtx` files.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "win_evtx"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

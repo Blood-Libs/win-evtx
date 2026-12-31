@@ -1,0 +1,364 @@
+/// Windows Event Log (`.evtx`) 4,096-byte File Header (`"ElfFile\0"`) parser,
+/// serializer, and zero-allocation streaming file view (`EvtxFileView`, `ChunkIter`,
+/// `OrderedChunkIter`).
+namespace win_evtx
+
+/// Fixed size of the EVTX file header block in bytes (4 KiB).
+pub const EVTX_FILE_HEADER_SIZE: u64 = 4096u64
+/// Fixed size of the populated EVTX file header prefix (bytes `0..128`).
+pub const EVTX_FILE_HEADER_PREFIX_SIZE: u64 = 128u64
+/// Expected EVTX major format version (`3`).
+pub const EVTX_MAJOR_VERSION: u16 = 3u16
+/// Expected EVTX minor format version (`1`).
+pub const EVTX_MINOR_VERSION: u16 = 1u16
+
+/// File header flag: clean / no flags set.
+pub const HEADER_FLAG_EMPTY: u32 = 0x0u32
+/// File header flag: file was modified without a clean close (`DIRTY`).
+pub const HEADER_FLAG_DIRTY: u32 = 0x1u32
+/// File header flag: log has reached maximum size and wrapped (`FULL`).
+pub const HEADER_FLAG_FULL: u32 = 0x2u32
+/// File header flag: CRC-32 checksum is omitted (`NO_CRC32`).
+pub const HEADER_FLAG_NO_CRC32: u32 = 0x4u32
+
+/// Little-endian u64 encoding of the 8-byte file signature `"ElfFile\0"`.
+priv const ELF_FILE_MAGIC_LE: u64 = 0x0065_6C69_4666_6C45u64
+
+/// Parsed 128-byte EVTX file header (residing at the start of the 4,096-byte header block).
+@derive(Copy, Eq, Show)
+pub struct EvtxFileHeader {
+    pub first_chunk_number: u64
+    pub last_chunk_number: u64
+    pub next_record_identifier: u64
+    pub header_size: u32
+    pub minor_version: u16
+    pub major_version: u16
+    pub header_block_size: u16
+    pub chunk_count: u16
+    pub flags: u32
+    /// Stored IEEE CRC-32 of bytes `0..120` (at offset `124`).
+    pub checksum: u32
+    /// Computed IEEE CRC-32 of bytes `0..120` from the parsed buffer.
+    pub computed_checksum: u32
+}
+
+/// Parse an EVTX file header from the first 128 bytes of `data`.
+/// Computes the IEEE CRC-32 of bytes `0..120` without rejecting mismatches (matching
+/// `evtx::EvtxFileHeader::from_bytes`); use `validate_checksum()` or `parse_strict()`
+/// to enforce CRC-32 integrity.
+pub fn EvtxFileHeader.parse(data: [u8]) -> EvtxFileHeader fails { EvtxError } {
+    if data.len() < EVTX_FILE_HEADER_PREFIX_SIZE {
+        fail .Truncated { needed: EVTX_FILE_HEADER_PREFIX_SIZE, available: data.len() }
+    }
+    if std.bytes.load_u64_le(data, 0u64) != ELF_FILE_MAGIC_LE {
+        fail .InvalidFileMagic
+    }
+    let first_chunk_number: u64 = std.bytes.load_u64_le(data, 8u64)
+    let last_chunk_number: u64 = std.bytes.load_u64_le(data, 16u64)
+    let next_record_identifier: u64 = std.bytes.load_u64_le(data, 24u64)
+    let header_size: u32 = std.bytes.load_u32_le(data, 32u64)
+    let minor_version: u16 = std.bytes.load_u16_le(data, 36u64)
+    let major_version: u16 = std.bytes.load_u16_le(data, 38u64)
+    let header_block_size: u16 = std.bytes.load_u16_le(data, 40u64)
+    let chunk_count: u16 = std.bytes.load_u16_le(data, 42u64)
+    let flags: u32 = std.bytes.load_u32_le(data, 120u64)
+    let checksum: u32 = std.bytes.load_u32_le(data, 124u64)
+    let computed_checksum: u32 = crc32_ieee(data[0u64..120u64])
+    EvtxFileHeader {
+        first_chunk_number: first_chunk_number,
+        last_chunk_number: last_chunk_number,
+        next_record_identifier: next_record_identifier,
+        header_size: header_size,
+        minor_version: minor_version,
+        major_version: major_version,
+        header_block_size: header_block_size,
+        chunk_count: chunk_count,
+        flags: flags,
+        checksum: checksum,
+        computed_checksum: computed_checksum,
+    }
+}
+
+/// Parse a full 4,096-byte EVTX file header block and strictly verify its IEEE CRC-32
+/// (unless `HEADER_FLAG_NO_CRC32` is set).
+pub fn EvtxFileHeader.parse_strict(data: [u8]) -> EvtxFileHeader fails { EvtxError } {
+    if data.len() < EVTX_FILE_HEADER_SIZE {
+        fail .Truncated { needed: EVTX_FILE_HEADER_SIZE, available: data.len() }
+    }
+    let hdr: EvtxFileHeader = EvtxFileHeader.parse(data)?
+    if !hdr.validate_checksum() {
+        fail .InvalidFileHeaderChecksum { expected: hdr.checksum, found: hdr.computed_checksum }
+    }
+    hdr
+}
+
+/// Return `true` if `HEADER_FLAG_NO_CRC32` is set or `checksum == computed_checksum`.
+@inline(always)
+pub fn EvtxFileHeader.validate_checksum(h: EvtxFileHeader) -> bool {
+    ((h.flags & HEADER_FLAG_NO_CRC32) != 0u32) || (h.checksum == h.computed_checksum)
+}
+
+/// Return `true` if `HEADER_FLAG_DIRTY` is set.
+@inline(always)
+pub fn EvtxFileHeader.is_dirty(h: EvtxFileHeader) -> bool {
+    (h.flags & HEADER_FLAG_DIRTY) != 0u32
+}
+
+/// Return `true` if `HEADER_FLAG_FULL` is set.
+@inline(always)
+pub fn EvtxFileHeader.is_full(h: EvtxFileHeader) -> bool {
+    (h.flags & HEADER_FLAG_FULL) != 0u32
+}
+
+/// Return `true` if `HEADER_FLAG_NO_CRC32` is set.
+@inline(always)
+pub fn EvtxFileHeader.has_no_crc32(h: EvtxFileHeader) -> bool {
+    (h.flags & HEADER_FLAG_NO_CRC32) != 0u32
+}
+
+/// Serialize `h` into a 4,096-byte zero-padded EVTX file header block at `dst[0..4096]`,
+/// computing and storing the IEEE CRC-32 over bytes `0..120` at offset `124`
+/// (or `0` when `HEADER_FLAG_NO_CRC32` is set).
+pub fn write_file_header_block(h: EvtxFileHeader, mut dst: [u8]) fails { EvtxError } {
+    if dst.len() < EVTX_FILE_HEADER_SIZE {
+        fail .Truncated { needed: EVTX_FILE_HEADER_SIZE, available: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < EVTX_FILE_HEADER_SIZE {
+        dst[i] = 0u8
+        i += 1u64
+    }
+    std.bytes.store_u64_le_slice(mut dst, 0u64, ELF_FILE_MAGIC_LE)
+    std.bytes.store_u64_le_slice(mut dst, 8u64, h.first_chunk_number)
+    std.bytes.store_u64_le_slice(mut dst, 16u64, h.last_chunk_number)
+    std.bytes.store_u64_le_slice(mut dst, 24u64, h.next_record_identifier)
+    std.bytes.store_u32_le_slice(mut dst, 32u64, h.header_size)
+    std.bytes.store_u16_le_slice(mut dst, 36u64, h.minor_version)
+    std.bytes.store_u16_le_slice(mut dst, 38u64, h.major_version)
+    std.bytes.store_u16_le_slice(mut dst, 40u64, h.header_block_size)
+    std.bytes.store_u16_le_slice(mut dst, 42u64, h.chunk_count)
+    std.bytes.store_u32_le_slice(mut dst, 120u64, h.flags)
+    let crc: u32 = if (h.flags & HEADER_FLAG_NO_CRC32) != 0u32 {
+        0u32
+    } else {
+        crc32_ieee(dst[0u64..120u64])
+    }
+    std.bytes.store_u32_le_slice(mut dst, 124u64, crc)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation EVTX File View & Chunk Iterators
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation borrowing view over an in-memory `.evtx` file buffer.
+@derive(Copy)
+pub struct EvtxFileView {
+    pub data: [u8]
+    pub header: EvtxFileHeader
+    /// Number of complete 65,536-byte chunks following the 4,096-byte header.
+    pub whole_chunks: u64
+    /// Total chunk slots including any trailing truncated chunk (`>= 1` byte past header).
+    pub total_slots: u64
+}
+
+/// Parse an `.evtx` file buffer into a zero-allocation `EvtxFileView` (lenient on file header
+/// CRC-32; inspect `view.header.validate_checksum()` or use `EvtxFileView.parse_strict`).
+pub fn EvtxFileView.parse(data: [u8]) -> EvtxFileView fails { EvtxError } {
+    if data.len() < EVTX_FILE_HEADER_SIZE {
+        fail .Truncated { needed: EVTX_FILE_HEADER_SIZE, available: data.len() }
+    }
+    let header: EvtxFileHeader = EvtxFileHeader.parse(data)?
+    let body_len: u64 = data.len() - EVTX_FILE_HEADER_SIZE
+    let whole_chunks: u64 = body_len / EVTX_CHUNK_SIZE
+    let rem: u64 = body_len % EVTX_CHUNK_SIZE
+    let total_slots: u64 = if rem == 0u64 { whole_chunks } else { whole_chunks + 1u64 }
+    EvtxFileView {
+        data: data,
+        header: header,
+        whole_chunks: whole_chunks,
+        total_slots: total_slots,
+    }
+}
+
+/// Parse an `.evtx` file buffer and strictly require a valid file header IEEE CRC-32.
+pub fn EvtxFileView.parse_strict(data: [u8]) -> EvtxFileView fails { EvtxError } {
+    let view: EvtxFileView = EvtxFileView.parse(data)?
+    if !view.header.validate_checksum() {
+        fail .InvalidFileHeaderChecksum {
+            expected: view.header.checksum,
+            found: view.header.computed_checksum,
+        }
+    }
+    view
+}
+
+/// Return the parsed `EvtxFileHeader`.
+@inline(always)
+pub fn EvtxFileView.header(v: EvtxFileView) -> EvtxFileHeader {
+    v.header
+}
+
+/// Return the raw byte slice of physical chunk slot `index` (up to 65,536 bytes).
+pub fn EvtxFileView.chunk_bytes(v: EvtxFileView, index: u64) -> [u8] fails { EvtxError } {
+    if index >= v.total_slots {
+        fail .OffsetOutOfBounds { offset: index, len: v.total_slots }
+    }
+    let off: u64 = EVTX_FILE_HEADER_SIZE + index * EVTX_CHUNK_SIZE
+    let rem: u64 = v.data.len() - off
+    let slice_len: u64 = if rem >= EVTX_CHUNK_SIZE { EVTX_CHUNK_SIZE } else { rem }
+    v.data[off..off + slice_len]
+}
+
+/// Parse physical chunk slot `index` without requiring CRC-32 validation.
+pub fn EvtxFileView.chunk_at(v: EvtxFileView, index: u64) -> EvtxChunkView fails { EvtxError } {
+    let slice: [u8] = v.chunk_bytes(index)?
+    EvtxChunkView.parse(slice, index)?
+}
+
+/// Parse physical chunk slot `index` and strictly validate both chunk header and records CRC-32.
+pub fn EvtxFileView.chunk_at_strict(v: EvtxFileView, index: u64) -> EvtxChunkView fails { EvtxError } {
+    let slice: [u8] = v.chunk_bytes(index)?
+    EvtxChunkView.parse_strict(slice, index)?
+}
+
+/// Locate the physical chunk slot holding the lowest `first_event_record_id` (matching Windows
+/// Event Viewer and `evtx::EvtxParser::oldest_chunk` for wrapped logs). Zero heap allocations.
+pub fn EvtxFileView.oldest_chunk_index(v: EvtxFileView) -> u64 {
+    let best_id: u64 = std.u64.MAX
+    let best_idx: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < v.total_slots {
+        let off: u64 = EVTX_FILE_HEADER_SIZE + idx * EVTX_CHUNK_SIZE
+        let rem: u64 = v.data.len() - off
+        if rem >= EVTX_CHUNK_HEADER_SIZE {
+            let slice: [u8] = v.data[off..off + EVTX_CHUNK_HEADER_SIZE]
+            if is_chunk_magic(slice) {
+                let first_id: u64 = std.bytes.load_u64_le(slice, 24u64)
+                let last_id: u64 = std.bytes.load_u64_le(slice, 32u64)
+                if first_id <= last_id && first_id < best_id {
+                    best_id = first_id
+                    best_idx = idx
+                }
+            }
+        }
+        idx += 1u64
+    }
+    best_idx
+}
+
+/// Return a zero-allocation iterator over all non-empty chunks in physical order.
+@inline(always)
+pub fn EvtxFileView.chunks(v: EvtxFileView) -> ChunkIter {
+    ChunkIter {
+        view: v,
+        next_index: 0u64,
+        validate_checksums: false,
+    }
+}
+
+/// Return a zero-allocation iterator over all non-empty chunks in physical order,
+/// validating every chunk's header and event-records CRC-32.
+@inline(always)
+pub fn EvtxFileView.chunks_strict(v: EvtxFileView) -> ChunkIter {
+    ChunkIter {
+        view: v,
+        next_index: 0u64,
+        validate_checksums: true,
+    }
+}
+
+/// Return a zero-allocation iterator over all non-empty chunks in logical record order
+/// (starting at `oldest_chunk_index()` and wrapping around to slot 0, matching `evtx 0.18.0`).
+@inline(always)
+pub fn EvtxFileView.chunks_in_record_order(v: EvtxFileView, validate_checksums: bool) -> OrderedChunkIter {
+    let oldest: u64 = v.oldest_chunk_index()
+    OrderedChunkIter {
+        view: v,
+        oldest: oldest,
+        cursor: oldest,
+        wrapped: false,
+        validate_checksums: validate_checksums,
+    }
+}
+
+/// Zero-allocation iterator over non-empty physical chunks in an `EvtxFileView`.
+@derive(Copy)
+pub struct ChunkIter {
+    priv view: EvtxFileView
+    priv next_index: u64
+    priv validate_checksums: bool
+}
+
+/// Yield the next non-empty chunk, skipping all-zero chunks (common in dirty/preallocated logs).
+pub fn ChunkIter.next(mut it: ChunkIter) -> Option<EvtxChunkView> fails { EvtxError } {
+    while it.next_index < it.view.total_slots {
+        let idx: u64 = it.next_index
+        it.next_index += 1u64
+        let slice: [u8] = it.view.chunk_bytes(idx)?
+        if is_all_zero_bytes(slice) {
+            continue
+        }
+        if slice.len() < EVTX_CHUNK_HEADER_SIZE {
+            // Trailing partial bytes past whole chunks that cannot hold a chunk header end the scan.
+            if idx >= it.view.whole_chunks {
+                return .None
+            }
+            fail .Truncated { needed: EVTX_CHUNK_HEADER_SIZE, available: slice.len() }
+        }
+        if idx >= it.view.whole_chunks && !is_chunk_magic(slice) {
+            return .None
+        }
+        let chunk: EvtxChunkView = if it.validate_checksums {
+            EvtxChunkView.parse_strict(slice, idx)?
+        } else {
+            EvtxChunkView.parse(slice, idx)?
+        }
+        return .Some(chunk)
+    }
+    .None
+}
+
+/// Zero-allocation iterator over non-empty chunks in logical record order (handling wrap-around).
+@derive(Copy)
+pub struct OrderedChunkIter {
+    priv view: EvtxFileView
+    priv oldest: u64
+    priv cursor: u64
+    priv wrapped: bool
+    priv validate_checksums: bool
+}
+
+/// Yield the next non-empty chunk in logical record order.
+pub fn OrderedChunkIter.next(mut it: OrderedChunkIter) -> Option<EvtxChunkView> fails { EvtxError } {
+    loop {
+        let limit: u64 = if it.wrapped { it.oldest } else { it.view.total_slots }
+        while it.cursor < limit {
+            let idx: u64 = it.cursor
+            it.cursor += 1u64
+            let slice: [u8] = it.view.chunk_bytes(idx)?
+            if is_all_zero_bytes(slice) {
+                continue
+            }
+            if slice.len() < EVTX_CHUNK_HEADER_SIZE {
+                if idx >= it.view.whole_chunks {
+                    break
+                }
+                fail .Truncated { needed: EVTX_CHUNK_HEADER_SIZE, available: slice.len() }
+            }
+            if idx >= it.view.whole_chunks && !is_chunk_magic(slice) {
+                break
+            }
+            let chunk: EvtxChunkView = if it.validate_checksums {
+                EvtxChunkView.parse_strict(slice, idx)?
+            } else {
+                EvtxChunkView.parse(slice, idx)?
+            }
+            return .Some(chunk)
+        }
+        if it.wrapped || it.oldest == 0u64 {
+            return .None
+        }
+        it.wrapped = true
+        it.cursor = 0u64
+    }
+}
