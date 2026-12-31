@@ -157,6 +157,27 @@ let evtx_file: Vec<u8> = w.finish()?
 | Canonical `.evtx` Writer (`EvtxWriter`) | Beyond upstream | Emits full valid multi-chunk `.evtx` files readable by `evtx 0.18.0` |
 | Freestanding `wasm32-unknown-unknown` (0 host imports) | Beyond upstream | `evtx 0.18.0` pulls `ahash`/`getrandom` requiring JS imports on WASM32 |
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `evtx` 0.18.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`8266275382666730053`), ABBA interleaving, and `5×` liveness gates. Full harness and all 180 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 179-win-evtx Benchmark Workload (Windows Event Log `.evtx` + Binary XML `BinXml`)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.665 ms/call | 0.358 ms/call | Rust 1.86× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2184 KiB | 3372 KiB | -35% |
+| **Native ELF binary** (stripped release) | 245.1 KiB | 1026.0 KiB | -76% |
+| **Release build time** (cold) | 2.2s | 24.4s | 11.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.975 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 131.1 KiB / **56.5 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 75.7 KiB / **46.0 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0` (1.04s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **1.86×** natively (`0.665 ms` vs `0.358 ms`) and Blood runs **100% freestanding in WASM32** (`0.975 ms`, `46.0 KiB` `Oz` gz, `0` host imports), whereas `evtx` 0.18.0 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -76% native ELF, and -35% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the MIT License (`LICENSE`). See `NOTICE.md` for upstream attributions.
