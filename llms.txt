@@ -1,0 +1,27 @@
+# win-evtx (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Windows Event Log (.evtx ElfFile/ElfChnk) & Binary XML (BinXml) codec: IEEE CRC-32, templates/substitutions, GUID/SID/FILETIME, XML renderer & EvtxWriter
+
+- Version: v0.1.0
+- Package name: win_evtx
+- Install: `blood pkg add github:Blood-Libs/win-evtx@v0.1.0 --name win_evtx`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/win-evtx
+- Docs: https://blood-libs.github.io/win-evtx/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.665 ms vs Rust 0.358 ms (0.54x Rust/Blood)
+- WASM32: Blood 0.975 ms (Rust N/A freestanding)
+- Native ELF: Blood 245.1 KiB vs Rust 1026.0 KiB (-76%)
+- Peak RSS: Blood 2184 KiB vs Rust 3372 KiB (-35%)
+
+## Modules (6 source files, 6312 LOC, 39 pub fn)
+- `binxml.blood` (2065 LOC, 10 pub fn, 55 pub types)
+- `chunk.blood` (458 LOC, 6 pub fn, 12 pub types)
+- `error.blood` (366 LOC, 7 pub fn, 3 pub types)
+- `header.blood` (364 LOC, 1 pub fn, 12 pub types)
+- `record.blood` (801 LOC, 13 pub fn, 12 pub types)
+- `writer.blood` (943 LOC, 2 pub fn, 4 pub types)
